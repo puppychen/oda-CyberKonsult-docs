@@ -9,8 +9,9 @@ owner: ODA Cyber Konsult
 
 > **ODA Cyber Konsult - 資安助手 RAG 系統**
 >
-> 文件版本：1.0.0
+> 文件版本：1.1.0
 > 建立日期：2026-03-01
+> 最後更新：2026-10-21
 > 文件類型：架構決策紀錄（Architecture Decision Records）
 
 ---
@@ -460,6 +461,28 @@ RAG 知識庫無法涵蓋所有資安知識（尤其是最新法規修正、新�
 
 ---
 
+## ADR-012：共享資料庫的遷移所有權防護
+
+**狀態：Accepted（2026-10-21）**。補強 ADR-003 的實際遷移邊界，原 ADR 作為歷史決策保留。
+
+兩個 ORM 共用 schema 時，單靠文件宣告各自管理，仍可能把對方或 raw-SQL 管理表判為應刪物件。採 `contracts/database-ownership.yml` 統一宣告表所有權；Prisma 移除未使用的 Python model 影子宣告，產生差異與部署都走受保護 wrapper。既有 migration SQL 固定 SHA，不改寫已套用歷史；新 SQL 要符合所有權白名單。Alembic autogenerate 排除外部表及反射存在但不在 ORM metadata 的表；執行 hook 拒絕跨所有權、複句、越界 rename/reference 及未審查的不透明 SQL。
+
+本機使用 `rag_service.db.migrate` 協調預檢及套用。既有 DB 有未套用的混合所有權舊歷史或未完成 Prisma migration 時停止；需要升級時先取得備份及隔離預演證據。已在目前 head 且無待套用 migration 時正常 no-op，不要求每次開發啟動重做備份。全新 DB 重播與既有升級分開驗證，不能用其中一條路徑取代另一條。
+
+此方案避免立即拆 DB 的資料搬移風險，代價是維護所有權契約及受保護命令。反論是以不同 DB/schema 或 DB role 強制隔離更強，但本批不引入資料搬移與新的部署邊界。wrapper 不是資料庫權限控制，直接使用管理者 SQL 或繞過命令不在其保證內。新增 `014` 採相容欄位與修正版前進，不宣稱刪欄位可無損回退。
+
+## ADR-013：PostgreSQL 持久清洗派工與執行權隔離
+
+**狀態：Accepted（2026-10-21）**。本機先確保恢復、取消及逐檔成果一致，再另驗正式環境負載。
+
+以既有 `tasks`／`task_files` 保存工作與完成點，新增 lease token、以 DB 時間計算的到期點、`updated_at` 及 cleaning attempt UUID。claim 使用共享 advisory lock 搭配 Task row lock／skip locked，讓不同程序共同遵守相同併發上限。程序內 coroutine 與喚醒事件不是工作來源，程序消失後由其他 worker 接手過期工作。
+
+CPU 工作移至執行緒，短 DB 交易先後檢查執行權；發布、逐檔更新、取消及終態使用 Task row lock。輸出放在 task／lease／file 專屬路徑，先暫存再原子發布，DB commit 後才可取得下載指標。中斷留下的未引用成果不對外可見；清理與保留期限需依維運政策另行確認，不能自動刪除使用者舊成果。
+
+進度由各程序輪詢共享 DB 並發布權威快照；新連線取得目前狀態，NestJS 上游重連必須重新驗證目前身分及訂閱所有權。失效 worker 不直接發布進度。入庫跨 PG／Qdrant／BM25 不假設分散式原子交易，採失敗後重新鎖定與權威狀態確認，避免舊補償清除成功重試。
+
+反論是引入專用訊息佇列能提供更多派工功能，但也增加本機依賴與操作面。本批沿用 PostgreSQL；代價是 polling 與共享鎖的負擔，正式容量仍須另量測。嚴格 NLP、逐檔 fail-closed 與部分成功流程維持不變；不以較弱辨識能力換取未經確認的吞吐通過。
+
 ## ADR 索引
 
 | ADR | 標題 | 狀態 | 相關 FR |
@@ -475,6 +498,8 @@ RAG 知識庫無法涵蓋所有資安知識（尤其是最新法規修正、新�
 | ADR-009 | Presidio PII 偵測 | Accepted | FR-04 |
 | ADR-010 | 階層式 Chunking | Accepted | FR-02, FR-17 |
 | ADR-011 | Contracts as Code 跨層常數 SSoT | Accepted | FR-02, 全域 |
+| ADR-012 | 共享資料庫的遷移所有權防護 | Accepted | 全域資料保護 |
+| ADR-013 | PostgreSQL 持久清洗派工與執行權隔離 | Accepted | FR-04, FR-09, FR-18 |
 
 ---
 

@@ -24,7 +24,21 @@ owner: ODA Cyber Konsult
 
 ---
 
-## 文件鏈
+## 給 Jake 看（決策 / 簽收）
+
+（無；本批開工決策與示意位於 [修正計畫](../02-design/prototype/local-stability-repair-plan.html)。）
+
+## 給 AI 引用（細節記錄）
+
+| 檔名 | audience | purpose | status | 摘要 |
+|------|----------|---------|--------|------|
+| [local-stability-evidence.ai.md](./local-stability-evidence.ai.md) | ai-primary | reference | review | 本機穩定性實作、機器／真 DB／瀏覽器／故障證據及未完成限制；不得視為整批驗收完成 |
+
+## 雙用
+
+既有策略、操作指南與 E2E 參考維持上方文件清單；未將歷史文件的完整性標記推定為本批已驗收。
+
+## 驗證文件鏈
 
 ```
 test-strategy（策略與目標）

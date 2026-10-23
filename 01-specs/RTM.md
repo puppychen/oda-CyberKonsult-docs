@@ -9,9 +9,9 @@ owner: ODA Cyber Konsult
 
 > **ODA Cyber Konsult - 資安助手 RAG 系統**
 >
-> 文件版本：1.16.0
+> 文件版本：1.17.0
 > 建立日期：2026-03-01
-> 最後更新：2026-07-31
+> 最後更新：2026-10-21
 > 文件類型：需求追溯矩陣（Requirements Traceability Matrix）
 
 ---
@@ -20,6 +20,7 @@ owner: ODA Cyber Konsult
 
 | 版本 | 日期 | 變更說明 |
 |------|------|----------|
+| v1.17.0 | 2026-10-21 | 補充本機穩定性契約至實作／測試的追溯；區分真 DB／瀏覽器證據與吞吐、外部模型及最後品質關卡未完成項目 |
 | v1.7.0 | 2026-07-11 | RFC-001：六角色契約、回應層級直接提示詞、新手每日額度、Token 失效與前端驗收追溯 |
 | v1.8.0 | 2026-07-12 | RFC-002：新增 FR-24 分類、API、migration 與測試追溯 |
 | v1.9.0 | 2026-07-12 | RFC-003：新增任務命名、快速改名、UTC／台灣時間與 migration 012 追溯 |
@@ -440,6 +441,21 @@ User Story (PRD.md)
 - [ ] 合規性自動化稽核
 
 ---
+
+## 本機穩定性補充追溯（2026-10-21）
+
+「已實作／定向通過」不等於整批完成；完整最後檢查、已核准的吞吐優先順序調整與部署驗證狀態見 [證據記錄](../02-testing/local-stability-evidence.ai.md)。
+
+| 需求 | SRS 契約 | 主要實作 | 可重跑證據與目前界線 |
+|------|----------|----------|--------------------|
+| FR-04、US-04-01／04-04 | STAB-CLEAN-01／02 | detector／bounded_nlp、clean／download／review、CleaningProcessor、Admin HomePage | test_detector_capability、test_cleaning_processor、test_download_api；真瀏覽器混合成功／失敗及 ZIP 已通過；完整 NLP 的 1MB 清洗與 ZIP 通過；吞吐依 Jake 選 A 後續再議 |
+| FR-01 | STAB-IDENTITY-01／02 | JwtAuthGuard、TaskGateway、shared browser-session、三端 client／useAuth、Cleaner AuthContext、Admin SSO | pageIdentity／useAuthSession／AppSession／openCleanerWithSso、JWT／gateway／rate-limit E2E；真 session 登出 HTTP／WS 與其他 session 保留已通過 |
+| FR-18 | STAB-DRAFT-01 | FileReviewPage 四區草稿與不可變 mutation 目標 | FileReviewPage.test、真 onlineManager 離線換檔、瀏覽器標籤／品質儲存及取消離開已通過 |
+| FR-02、US-02-03 | STAB-CHAT-01、STAB-HISTORY-01 | ChatPage／useChat／Sidebar、chat DTO／repository | React 延遲回應與刪除競爭、真 PG 第120筆本人歷史與瀏覽器來源引用已通過；限額真 OpenAI 三模式／引用／重新載入已驗；embedding 仍為本機替身 |
+| FR-09、US-09-01 | STAB-QUEUE-01／02／03、STAB-PROGRESS-01 | TaskRepository、TaskQueue、processor、WS manager、TaskGateway、Alembic014 | test_postgres_stability 的兩程序1000任務、stale lease／取消／強制中斷恢復／20並發attempt／共享快照；真 WS 上游故障恢復已通過 |
+| 共用資料保護 | STAB-MIGRATION-01 | ownership contract、guarded Prisma script、Alembic env／ownership、db.migrate | Node SQL guard、真 autogenerate／execution guard、013→014隔離升級與current schema no-op已通過；全新DB 11份Prisma→Alembic014及no-op通過；來源DB備份完整還原／升級後30表既有資料雜湊未變 |
+| FR-18 入庫 | STAB-INGEST-01 | review.ingest_task、QdrantStore、BM25Store | 真 PG／Qdrant／SQLite 的 A失敗→B成功→A補償競爭，向量／BM25／效期／狀態比對通過 |
+| 本機可用性 | STAB-READY-01 | Nest health、FastAPI ready／recovery、dev-smoke | 真本機 TCP 故障代理：DB／Qdrant中斷503、存活200、恢復ready200及smoke0兩輪通過；100帳號30分鐘查詢9000次全200、無非預期錯誤；未涵蓋同時生成／清洗容量 |
 
 ## 參考文件
 

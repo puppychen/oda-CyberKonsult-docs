@@ -15,6 +15,7 @@ owner: Jake
 
 | 檔名 | audience | purpose | status | 摘要 |
 |------|----------|---------|--------|------|
+| [`local-stability-repair-plan.html`](./local-stability-repair-plan.html) | human-primary | decision | approved | 2026-10-21 已核准並執行；含六組修正、16 項完成條件、驗證邊界與五組操作示意；尚未完成整批驗證 |
 | [`source-file-pending-review-delete-mockup.html`](./source-file-pending-review-delete-mockup.html) | human-primary | decision | approved | 沿用現有 Cleaner 風格，呈現管理員邏輯刪除、已刪除篩選檢視、台灣時間、影響確認與操作結果 |
 | [`chat-response-regeneration-mockup.html`](./chat-response-regeneration-mockup.html) | human-primary | decision | review | 沿用現有 Chatbot 風格，保留舊回覆並在對話末端產生新回覆的完整狀態 |
 | [`web-reference-sources-mockup.html`](./web-reference-sources-mockup.html) | human-primary | decision | review | 沿用現有 Chatbot 風格的網路／知識庫參考來源收合、展開與無來源狀態 |

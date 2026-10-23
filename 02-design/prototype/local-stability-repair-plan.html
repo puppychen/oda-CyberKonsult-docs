@@ -1,0 +1,87 @@
+<!--
+---
+audience: human-primary
+purpose: decision
+status: approved
+owner: Jake
+---
+-->
+<!doctype html>
+<html lang="zh-Hant-TW">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ODA Cyber Konsult｜本機穩定化修正計畫・執行中</title>
+<style>
+:root{--ink:#17283f;--muted:#4e6076;--line:#d8e1ec;--bg:#f3f6fb;--blue:#1e3a8a;--cyan:#087f99;--warn:#80500c;--danger:#a32323}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.75 system-ui,"Microsoft JhengHei",sans-serif}main{max-width:1140px;margin:auto;padding:32px 24px 72px}h1{font-size:30px;line-height:1.4}h2{font-size:23px;margin:36px 0 12px}h3{font-size:18px;margin:0 0 10px}p{margin:8px 0 14px}a{color:var(--blue)}nav{display:flex;flex-wrap:wrap;gap:12px;margin:20px 0}.pill{display:inline-block;border-radius:20px;background:#e4ecff;color:var(--blue);padding:3px 12px;font-size:14px}.note{padding:14px 18px;background:#fff8df;border-left:4px solid #c3911b;color:#694b11}.card{background:#fff;border:1px solid var(--line);border-radius:10px;padding:22px;margin:16px 0}.muted,small{color:var(--muted)}table{border-collapse:collapse;width:100%;font-size:14px}th,td{text-align:left;vertical-align:top;padding:12px;border-bottom:1px solid var(--line)}th{background:#edf2fa}.table-wrap{overflow-x:auto}li{margin:7px 0}.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}.screen{border:1px solid var(--line);border-radius:8px;overflow:hidden;background:#fff}.bar{padding:12px 16px;background:#eaf0fa;border-bottom:1px solid var(--line);font-weight:650}.pad{padding:18px}.alert{padding:12px 14px;border-radius:6px;background:#fff8e8;color:#734a0a;margin:0 0 14px}.error{background:#fff0ee;color:var(--danger)}.ok{background:#edf8f2;color:#16633f}.draft{display:inline-block;padding:2px 8px;color:#80500c;background:#fff4d9;font-size:13px;border-radius:4px}button{font:inherit;padding:8px 14px;border:1px solid #b7c7de;border-radius:6px;background:#fff;color:var(--blue);margin:4px 6px 4px 0;min-height:44px}.primary{background:var(--blue);color:#fff}button:disabled{color:#77889c;background:#e9edf3;cursor:not-allowed}input,textarea{width:100%;padding:10px 12px;border:1px solid #b7c7de;border-radius:6px;font:inherit;margin:6px 0 12px;background:#fff;color:var(--ink)}textarea{min-height:105px}label{display:block;font-size:14px;font-weight:600}input[type=checkbox]{width:auto;margin:8px}code{font-size:.88em;overflow-wrap:anywhere}.annotation{font-size:13px;margin:12px 0 0;color:#6d4b0c;background:#fff8e4;padding:10px}.row{padding:10px 0;border-bottom:1px solid var(--line)}.active{padding:10px;background:#eaf4fa;border-left:3px solid var(--cyan)}.stopped{font-size:13px;color:var(--muted)}.foot{margin-top:40px;border-top:1px solid var(--line);padding-top:20px}@media(max-width:780px){.grid{grid-template-columns:1fr}main{padding:20px 14px}h1{font-size:25px}}
+</style>
+</head>
+<body><main>
+<span class="pill">修正計畫與靜態示意｜2026-10-21 已完成本機品質驗證，人工待驗</span>
+<h1>先讓本機使用者正常、穩定地完成操作</h1>
+<p>本頁保留已核准的修正範圍與完成條件；目前已開始修改正式程式，完整驗證仍在進行，本頁不是測試通過報告。基準版本為 <code>21f2ec3</code>，使用者原有未提交變更保留。隔離資源清理與少量外部 LLM 呼叫仍待個別授權。</p>
+<nav aria-label="計畫導覽"><a href="#scope">範圍</a><a href="#work">工作與完成條件</a><a href="#design">架構及契約</a><a href="#screens">操作示意</a><a href="#verification">驗證與限制</a><a href="#approval">確認事項</a></nav>
+<section id="scope"><h2>已確認的需求與保護範圍</h2>
+<blockquote>「1 是，不過此功能先暫停不進行。<br>2 是，自動恢復。<br>3. 先求本機穩定，部署上線後要再做驗證。<br>4 誰的歷史搜尋？做用在哪？期待是全部。<br>5 成功的可以」</blockquote>
+<p>本計畫的理解：Google Drive 未來仍須清洗審核，本次延後；重啟後自動接續未完成工作；先驗證本機，上線後另驗；Chatbot 搜尋登入者自己全部歷史對話的標題；批次成功檔可以繼續送審與入庫。</p>
+<p><strong>保護不變：</strong>六種角色與原有三層回應權限、送審者與批准者分離、審核凍結、法規分類與來源刪除保護、聊天額度與 attempt 重試保護、既有資料、目前頁面版型，以及使用者既有變更。</p>
+<p><strong>本批排除：</strong>Google Drive 修復或移除、正式部署與 Cloud Build 修改、commit／push、批次依賴升級、報告匯出入口開放。既有資料修復不隱含授權。</p>
+</section>
+<section id="work"><h2>工作分組、完成條件與證據</h2>
+<p>以下六組採一次授權、依序交付證據；不是每組再詢問一次。時間為包含實作、測試、審查及修正的初估經過時間，把握度中低。</p>
+<div class="table-wrap"><table><thead><tr><th>工作／預估</th><th>使用情境與完成條件</th><th>最低充分證據／復原安排</th></tr></thead><tbody>
+<tr><td><strong>WI-1 清洗結果可信</strong><br>0.5–1 小時<br>可操作成果</td><td><strong>AC-1</strong> 偵測器、解析器或輸出失敗時，該檔顯示失敗原因，不產出可下載或入庫的未清洗原文；預覽也不能假成功。<br><strong>AC-2</strong> 真正零筆個資仍正常完成；混合成功／失敗時僅成功檔可送審、下載與入庫，全部失敗則任務失敗。已完成檔若缺少產物，下載須明確報錯，不能用空白或漏檔 ZIP 假成功。既有失敗檔不因恢復而冒充成功。</td><td>注入偵測故障、零個資、混合、全敗及完成產物遺失；核對檔案／DB／UI／下載內容。<br>程式可回退；不回填或刪除既有清洗產物。</td></tr>
+<tr><td><strong>WI-2 身分與憑證一致</strong><br>0.75–1.5 小時<br>可操作成果</td><td><strong>AC-3</strong> A 頁面遇到另一分頁登入 B、登出或認證狀態切換時，保留 A 的畫面與草稿但停止寫入，重新驗證鎖定 A；缺少該頁憑證不以其他介面 Cookie 代送。舊身分的背景回應也不得混入新身分畫面。<br><strong>AC-4</strong> 換密碼要求、密碼／Email／角色變更、停用、單一／全部登出對 HTTP 與 WebSocket 依既有撤銷範圍一致生效；一般登出不誤撤銷其他 Session；暫時斷線仍保留輸入。</td><td>實際 Guard 順序、跨分頁瀏覽器、六角色負向測試、WS 到期／撤銷與重連測試。保留既有登入限流及 Refresh 輪替保護。<br>程式可回退；不改真實使用者密碼或撤銷其 Session。</td></tr>
+<tr><td><strong>WI-3 草稿、對話與歷史</strong><br>1–2 小時<br>可操作成果</td><td><strong>AC-5</strong> 儲存標籤／品質檢查不覆蓋未存正文與備註；內容儲存才更新相應狀態；切換檔案前提醒未存修正。<br><strong>AC-6</strong> A 串流中切到 B、建立新對話或刪除目前對話後，晚到的回應／錯誤／完成事件不得改寫新畫面與對話 ID；安全重試不重複問答或扣額。<br><strong>AC-7</strong> 後端先依登入者與標題關鍵字查詢全部歷史，再穩定排序、分頁；第 51 筆以後能找到，不顯示其他人對話。空白、無結果、失敗、快速換查詢均有正確狀態。</td><td>使用現有 React 元件回歸，加實際瀏覽器操作；建立超過 50 筆合成歷史，驗證權限、計數、分頁和延遲回應。<br>程式可回退；不重寫既有對話內容或 ID。</td></tr>
+<tr><td><strong>WI-4 任務恢復與取消</strong><br>2–4.5 小時<br>可操作成果</td><td><strong>AC-8</strong> 使用既有 PostgreSQL 持久記錄工作執行權、存活訊號與逐檔完成點，以 DB 時間判定過期；同一任務只有一個有效執行者，同時執行數確實受設定限制。接手或取消後，舊 worker 不得發布檔案、寫入逐檔結果、進度、終態或有效通知。<br><strong>AC-9</strong> 建議本機依賴和服務完成初始化後 60 秒內恢復排程，依併發上限接續失去執行者的工作，排隊時間另計；已完成檔不重跑，原子檔案發布與狀態更新可承受中斷；已取消、已完成、已送審凍結、已批准或已入庫任務不復活。真正資料錯誤不無限自動重試。<br><strong>AC-10</strong> 取消落到任何 worker 均有效，後續不再派發新檔，執行中的同步步驟結束後不得發布新結果或將取消改回完成；完成與取消競爭只有一個終態。不同 worker 皆能取得進度。<br><strong>AC-16（新增建議）</strong> 新介面的同一次送出／雙擊／回應遺失重試只建立一個任務；刻意重新清洗仍可建立新任務，不以檔案相同永久去重。</td><td>真 PostgreSQL、至少兩 worker；正常關閉／強制中斷、過期執行權接手、舊 worker 晚到、重複啟動、建立回應遺失、逐檔寫入邊界及取消競爭。核對完成檔內容與計數不變。<br>向後相容新增欄位與索引；回復以修正版前進，不宣稱直接刪欄位可無損回退。</td></tr>
+<tr><td><strong>WI-5 遷移與入庫一致性</strong><br>1–2 小時<br>基礎保護，支援 WI-4</td><td><strong>AC-11</strong> 以工具可執行的管理邊界隔離 Prisma／Alembic；遷移預演不刪除另一端管理的表、欄位或資料。新任務欄位不破壞舊資料，既有 migration 不改寫。<br><strong>AC-12</strong> 失敗入庫 A 與重試 B 交錯時，A 的補償不得刪除 B 的成功資料、還原 B 的法規效期，或把 B 的入庫狀態倒退。真實提交結果不明時先確認持久化結果，不盲目刪除。</td><td>隔離 DB 的新建與升級路徑、差異／備份檢查；真 PG＋獨立 Qdrant 集合的雙請求故障交錯測試，比對 BM25／向量／法規效期／任務狀態。<br>部署新任務機制之前先完成此組；只新增相容結構，資料不一致以修正版前進或經確認的備份還原處理。</td></tr>
+<tr><td><strong>WI-6 本機交付驗證</strong><br>1.5–3 小時<br>可操作成果及證據</td><td><strong>AC-13</strong> 存活與就緒分開；DB、必要檢索元件不可用時 ready 回 503，啟動檢查驗內文及必要能力。DB／Qdrant 恢復後服務重新可用，不以關閉驗證掩蓋故障。<br><strong>AC-14</strong> 修正現有 E2E 的測試環境與替身，保留實際行為斷言。由瀏覽器從上傳入口完成分類→清洗→編修→送審→另一審核者批准→入庫→聊天引用→歷史查詢與下載；包含退回再送審、混合失敗及錯誤權限。<br><strong>AC-15</strong> 適用機器檢查、獨立審查、最終重跑完成；本批 Critical／Major 缺陷歸零，未驗與延後項目分開揭露。</td><td>真實本機 API／PG／Qdrant／檔案與瀏覽器；依賴可控故障注入＋核准後少量真實 LLM 呼叫。<br>還原測試前服務配置；既有服務不任意停止。只清理由本次建立的隔離測試資源。</td></tr>
+</tbody></table></div>
+<p><strong>順序：</strong>WI-1 → WI-2 → WI-3 → WI-5 → WI-4 → WI-6。WI-5 的工具與資料保護完成後，才啟用任務新結構。整批預估 <strong>8–15 小時</strong>達到客觀驗證可交付狀態，外部阻擋與等待人工決定另計。Jake 可在完成後安排約 15–25 分鐘操作確認。</p>
+<p class="note"><strong>已於 2026-10-21 一併核准的建議：</strong>① 恢復範圍亦包含升級前已卡住的 pending／processing 任務，但先核對來源、成果、狀態與執行者，不能直接重跑舊任務；② 同一次清洗送出只建立一個任務（AC-16）。</p>
+</section>
+<section id="design"><h2>架構、公開契約與影響</h2>
+<p>沿用 NestJS、FastAPI、React、PostgreSQL 與 Qdrant；工作協調與進度透過既有 PostgreSQL 共享。保留現有任務狀態列舉，用進度訊息表達恢復中。代價是必須正確處理執行權過期、舊工作結果隔離與跨儲存補償，這些是本批主要風險與測試重點。</p>
+<div class="table-wrap"><table><thead><tr><th>影響範圍</th><th>預計調整與回歸保護</th></tr></thead><tbody>
+<tr><td>Python data-pipeline / rag-service</td><td>detector、processor、preview、task queue／repository／models／lifespan、取消、WS、review 入庫；驗證零個資、正常清洗、審核凍結、來源邏輯刪除及法規版本。</td></tr>
+<tr><td>NestJS API</td><td>認證 Guard／JWT 共用檢查／WS、conversation controller／service／repository／DTO、health 與 E2E。<code>GET /api/chat/conversations</code> 新增選填 <code>search</code>，以標題、不分大小寫搜尋登入者全部歷史；既有 <code>limit</code>／<code>offset</code> 與無參數呼叫保持相容；排序加入 ID 作穩定次序。清洗建立請求提議新增選填 <code>cleaning_attempt_id</code>（UUID），與伺服器確認的操作者綁定，新介面重試沿用；舊客戶端不帶時保持相容。</td></tr>
+<tr><td>三前端與共用型別</td><td>認證狀態與請求綁定、Chatbot useChat／側欄搜尋／分頁、Cleaner 草稿保護、Admin／Cleaner 任務部分失敗與恢復提示。失敗檔原始內容不可藉下載或審核頁露出。</td></tr>
+<tr><td>資料與本機工具</td><td>新增相容 Alembic 欄位／索引、Prisma 管理邊界、本機啟動／smoke 不再隱藏失敗；使用獨立測試環境，避免污染既有 DB 與知識庫。預計約 35–55 個程式／測試／設定檔，實際數量依同一範圍調整。</td></tr>
+<tr><td>文件</td><td>核准後對齊 PRD／SRS／RTM／任務追蹤與本機操作、復原指引，保留 audience 與現有文件結構，依既定流程同步本批文件。</td></tr>
+</tbody></table></div>
+<p>不新增失敗檔「自動無限重試」或新的手動重試工作流；既有失敗紀錄保留，恢復只接續中斷工作。若要新增重試入口，須另列明確範圍。未核准前不套用任何 migration。</p>
+</section>
+<section id="screens"><h2>操作示意：沿用既有版型，只確認狀態與必要文字</h2>
+<p class="note">以下皆為靜態假資料示意。黃色註記是本次提出的行為或文字，請與整份計畫一起確認；不會另外逐張要求核准。</p>
+<div class="grid">
+<article class="screen" id="identity"><div class="bar">三介面共用：身分改變時保護原頁</div><div class="pad"><div class="alert">身分已變更，請以原帳號重新登入</div><label>原帳號<input readonly value="使用者 A（鎖定原帳號）"></label><label>未送出內容<textarea readonly>請補充目前的風險處理建議。</textarea></label><button class="primary" type="button">重新登入</button><button disabled type="button">送出</button><div class="annotation">提案：保留原頁與草稿、停止寫入；跨分頁改登入 B 不得把 A 的操作送成 B。</div></div></article>
+<article class="screen" id="draft"><div class="bar">Cleaner：內容修正與品質檢查分開儲存</div><div class="pad"><label>清洗後內容 <span class="draft">尚未儲存</span><textarea readonly>已補充資料刪除的操作步驟，這段修正尚未儲存。</textarea></label><label><input type="checkbox" checked disabled>無解析亂碼</label><div class="alert ok">品質檢查已儲存；內容修正仍保留，尚未儲存。</div><button type="button">儲存品質檢查</button><button class="primary" type="button">儲存編輯</button><div class="annotation">提案：只更新剛儲存的區塊；離開有未存修正的檔案前提示確認。</div></div></article>
+<article class="screen" id="chat"><div class="bar">Chatbot：串流中切到另一段歷史</div><div class="pad"><div class="row">對話 A <span class="stopped">已離開，舊串流停止更新目前畫面</span></div><div class="active"><strong>目前對話 B</strong><p>既有問題：如何安排備份演練？</p><p>以下繼續的是 B 的內容與識別碼。</p></div><label>下一則問題<input readonly value="請繼續說明 B 的演練步驟"></label><button class="primary" type="button">送出</button><div class="annotation">提案：保留切換自由；A 的晚到結果不能把目前對話改回 A。</div></div></article>
+<article class="screen" id="history"><div class="bar">Chatbot：搜尋自己的全部歷史</div><div class="pad"><label>搜尋我的全部歷史對話<input readonly value="備份"></label><div class="row">備份演練規劃 <small>較早的對話，也能搜尋到</small></div><div class="row">備份資料保存方式</div><p class="muted">共 12 筆符合條件；依最近更新排序</p><button type="button">上一頁</button><button type="button">下一頁</button><div class="annotation">提案：沿用標題搜尋、改由伺服器搜尋全部歷史，再分頁；載入／無結果／失敗重試各自顯示。</div></div></article>
+</div>
+<article class="screen" id="tasks" style="margin-top:16px"><div class="bar">Admin／Cleaner：恢復進度與部分失敗</div><div class="pad"><div class="alert">正在恢復未完成任務；已完成檔案保留。</div><div class="table-wrap"><table><thead><tr><th>檔案</th><th>狀態</th><th>後續操作</th></tr></thead><tbody><tr><td>資安作業說明.txt</td><td>清洗完成</td><td>可送審</td></tr><tr><td>風險案例.txt</td><td>清洗失敗：個資偵測暫時不可用</td><td>不可下載原文或入庫</td></tr><tr><td>備份流程.txt</td><td>等待恢復</td><td>自動接續</td></tr></tbody></table></div><button type="button">取消任務</button><p><span class="draft">完成後若仍有失敗檔</span> 顯示「部分檔案處理失敗」，並提供成功檔的下載與後續審核入口。</p><div class="annotation">提案：沿用現有 pending／processing／completed／failed／cancelled，不新增公開狀態值；成功檔可繼續，失敗檔不進審核與入庫。取消後不再產生新的完成結果。</div></div></article>
+</section>
+<section id="verification"><h2>驗證、效能與可重現性</h2>
+<ul>
+<li>先跑專案 lint／型別／單元／整合／build，再獨立審查；修正後以最新候選重新執行相關檢查。現有 E2E 失敗須修測試環境與接合，不能刪斷言或標 skip 充當通過。</li>
+<li>本機使用專用合成帳號、文字文件、獨立 DB 與 Qdrant 集合。真瀏覽器從受支援入口操作；預置資料僅用於大量歷史或負載，不能代替上傳／審核等必要步驟。</li>
+<li>功能驗證：六角色權限；零個資／偵測失敗／混合成功；草稿保留；斷線與重送；兩 worker 取消／恢復；DB／Qdrant 暫時失敗；同任務併發入庫。非同步與競爭案例至少重跑兩次。</li>
+<li>本機穩定基準：100 個登入身分混合讀取／查詢／輪詢持續 30 分鐘；以 1,000 筆合成待處理任務核對接手、限流與完成計數，不發送 1,000 次外部 LLM；清洗吞吐以固定 100 個 1 MB 合成 TXT 量測，目標 &gt;10 檔／分鐘，另記錄 CPU、記憶體、延遲及非預期錯誤。這是本機設定與資料集的證據，不外推成任意文件容量。</li>
+<li><strong>2026-10-21 後續決定：</strong>Jake 回覆「1 A／2 允許／3 同意／4 同意」：保留完整模型先修大檔穩定性，吞吐目標後續再議；准許新空隔離DB的舊遷移必要空表DROP、最多20次合成OpenAI請求及暫存mypy。本批不再把100×1MB吞吐當成本輪完成前提，也不宣稱原吞吐目標已達成。既有fixture與實際資料不在刪除授權內。</li>
+<li>安全與限流的預期 401／403／429 分開統計，不能關閉限流讓壓測變綠；若正常授權流量被共用 IP 限流誤擋，在同一認證範圍內修正計數身分並保留防濫用限制。</li>
+<li>真實 LLM 僅在逐項核准後，使用目前設定的 OpenAI API，傳送合成問題與合成文件片段；最多 20 次外部請求（包含標題、後續問題與重試）、每次最多 1,024 輸出 tokens，驗證三模式與來源。少量取樣不宣稱已證明完整外部 LLM P95 或 AI 正確率。</li>
+<li>99.5% 長期可用性、正式環境完整負載、正式供應商端到端 P95、正式備份還原及發布回復證據，列在部署後驗證；本批不能據此宣稱正式上線已達標。既有相依套件弱點不在本批整包升級，本機功能修正不代表正式資安驗收通過。</li>
+<li>記錄基準 commit、原 dirty 檔、Node／pnpm／uv 與鎖檔 checksum、DB migrations、合成資料 seed、時區 Asia/Taipei、具體命令與結果；交付版本對應最後測試候選。</li>
+</ul>
+<p><strong>測試操作：</strong>核准後可啟動、重啟本次專用的本機服務與隔離測試環境，建立合成資料並執行相容 migration。現有本機資料庫只在備份、差異檢查與隔離升級驗證通過後套用本批新增的相容結構，再啟用已核准的未完成任務恢復；不清空、不執行破壞性差異 SQL、不改寫既有 migration。若發現必須刪改舊資料或無法安全恢復，停止受影響工作並補問。</p>
+</section>
+<section id="approval" class="foot"><h2>你的決策</h2>
+<p>這是大型、Careful 修正批次，主要風險為任務恢復與入庫併發；所以先確認完整範圍，再連續實作與驗證。核准後不逐檔、逐測試再次詢問，只有越界、高風險新動作或無法安全恢復才停下。</p>
+<ol>
+<li><strong>修正範圍：</strong>是否同意 WI-1～WI-6、16 項完成條件與五組操作示意，包含「升級前卡住的未完成任務也可安全恢復」及「同一次清洗送出不重複建任務」兩個新增建議？Google Drive、部署、commit／push 均維持排除。預計 8–15 小時達到本機客觀驗證完成。</li>
+<li><strong>隔離測試環境清理（需個別同意）：</strong>是否同意測試過程重設、刪除及結束後清理本次自行建立且具唯一前綴的測試容器／測試 DB、測試向量集合與合成檔案？範圍只限該次隔離環境，實際使用者資料與其他服務不在其中。</li>
+<li><strong>少量外部 LLM 驗證（需個別同意）：</strong>是否同意向目前設定的 OpenAI API 傳送合成問題／文件片段，最多 20 次外部請求（包含輔助生成與重試）、每次最多 1,024 輸出 tokens？會產生供應商用量，不傳真實使用者文件或個資。</li>
+</ol>
+<p>請分別回覆 <strong>1 同意／調整；2 同意／拒絕；3 同意／拒絕</strong>。拒絕任一高風險操作時，保留對應測試資源或改用可控替身，並明列未驗界線；不把未驗項目標成通過。</p>
+</section>
+</main></body></html>

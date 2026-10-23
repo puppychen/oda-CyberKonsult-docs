@@ -9,12 +9,12 @@ owner: ODA Cyber Konsult
 
 > **ODA Cyber Konsult - 資安助手 RAG 系統**
 >
-> 文件版本：1.2.1
+> 文件版本：1.3.0
 > 建立日期：2026-03-01
-> 最後更新：2026-07-13
+> 最後更新：2026-10-21
 > 文件類型：運維手冊（Operations Runbook）
 
-> **TL;DR**：先用 `/health` 區分服務故障，再依 `sessionId` 查操作紀錄與 `auth_sessions`。Access Token 60 分鐘到期會自動刷新；只有 Refresh 400／401 才要求同頁重新登入，網路／429／5xx 不應清空頁面。
+> **TL;DR**：用 `/health/live` 判斷存活、`/health/ready` 判斷必要依賴是否可用；ready 503 時先查 DB／檢索，不以 `/health` 的 HTTP 200 宣告就緒。Access Token 60 分鐘到期會自動刷新；身分改變時保留原頁與草稿並鎖定原帳號，網路／429／5xx 不應清空頁面。
 
 ---
 
@@ -62,15 +62,15 @@ owner: ODA Cyber Konsult
 |------|------|------|---------|
 | `GET /health` | HTTP | 綜合健康檢查（DB + RAG） | `{"status":"healthy"}` |
 | `GET /health/live` | HTTP | 存活探針（Kubernetes） | `{"status":"ok"}` |
-| `GET /health/ready` | HTTP | 就緒探針（DB + RAG 連線） | `{"status":"ready"}` |
+| `GET /health/ready` | HTTP | 就緒探針（DB + RAG 必要能力） | 全部可用 200／`ready`；任一不可用 503 |
 
 ```bash
 # 快速檢查
-curl -s http://localhost:3051/health | python3 -m json.tool
+curl -sSf http://localhost:3051/health/ready
 
 # 預期回應
 # {
-#   "status": "healthy",
+#   "status": "ready",
 #   "checks": {
 #     "database": { "status": "up" },
 #     "ragService": { "status": "up" }
@@ -83,7 +83,39 @@ curl -s http://localhost:3051/health | python3 -m json.tool
 ```bash
 curl -s http://localhost:3502/health
 # {"status":"ok","service":"CyberKonsult RAG Service"}
+curl -sSf http://localhost:3502/health/ready
+# {"status":"ready","checks":{"database":"up","retrieval":"up"}}
 ```
+
+`/health` 與 `/health/live` 是存活資訊。RAG ready 另驗證任務恢復必需的 DB 欄位、已初始化的檢索元件與 Qdrant 成功狀態；元件回傳 `error` 物件不能算成功。DB／Qdrant 暫時不可用時 ready 為 503，依賴恢復後重試；不需關閉驗證或重新建立使用者任務。這不代表外部 LLM 正確率或正式 SLA 已驗證。
+
+### 本機啟動、遷移與任務恢復
+
+先停止舊版清洗 worker，依既有備份流程保存資料，並在獨立 DB 預演升級及檢查差異。新增 Alembic `014` 是執行新版任務恢復的前提；不能把新版 worker 直接連到缺欄位的舊 DB。不要使用 `prisma migrate dev`／`db push` 重整共享 schema。
+
+```bash
+# 根目錄：只產生 Prisma 自己管理範圍的差異，不執行差異 SQL。
+pnpm --filter @oda-cyber/api prisma:plan
+
+# Python workspace：預檢不套用。
+cd python
+uv run --package rag-service python -m rag_service.db.migrate
+
+# 僅在備份已驗證、隔離 014 升級已通過後套用。
+ODA_MIGRATION_BACKUP=/absolute/path/to/verified-backup.dump \
+ODA_MIGRATION_REHEARSED=014 \
+uv run --package rag-service python -m rag_service.db.migrate --apply
+```
+
+2026-10-21 本機已使用 PostgreSQL 16.2 容器內同版 `pg_dump`／`pg_restore` 完成私密全量備份與獨立DB還原，核對30表既有欄位資料後升級來源DB到014；未啟動來源資料處理。17.5 client 產生的備份因 `transaction_timeout` 與16.2不相容而中止過一次，來源當時未修改，失敗還原DB亦保留。執行時應優先用與伺服器相符的備份／還原工具。完整本機證據及限制見 [記錄](../02-testing/local-stability-evidence.ai.md)。
+
+備份環境變數是操作者對已完成前提的聲明，工具不會替代備份還原驗證。既有 DB 的混合舊歷史未完整套用、版本不明或 Prisma migration 未完成時會停止，應先釐清基線。schema 已到 head 且無待套用項目時正常 no-op。全新 DB 重播須另驗，不以既有 DB 的 013→014 成功外推；目前證據狀態見 [本機穩定性記錄](../02-testing/local-stability-evidence.ai.md)。
+
+所有 worker 使用相同 `RAG_MAX_WORKERS`。續期每 5 秒、lease 預設 30 秒到期、掃描每 2 秒；本機依賴初始化後的恢復目標 60 秒，排隊時間另計。取消提交共享 DB 後即生效；長同步步驟可以結束，但失效 worker 不得發布成果或倒退終態。完成／失敗檔保留原完成點，審核凍結與已取消／終止任務不復活。不要以手改 Task 狀態或刪除產物作為一般恢復方式。
+
+`FASTAPI_BASE_URL` 與 `FASTAPI_WS_URL` 必須指向同一組本機 RAG 服務；獨立測試埠不能只改 HTTP 位址。上游進度斷線後會在重驗身分後重訂閱；單一登出會使該 session 的 HTTP 失效，WS 在轉發前及最遲下一次定期檢查時失效，其他 session 不應被撤銷。
+
+啟動完成後，在根目錄執行 `pnpm smoke`。smoke 驗 ready 內文與依賴狀態，不只檢查 HTTP 200；測試環境可設定 `ODA_API_BASE_URL`／`ODA_RAG_BASE_URL`。大檔清洗若超出 NLP 能力須明確失敗，不以 pattern-only 降級冒充成功；目前吞吐限制及待確認取捨同見證據記錄。
 
 ### 2.3 Qdrant
 
