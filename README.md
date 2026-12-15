@@ -23,6 +23,7 @@ contracts/  ← cross-language shared constants
 | [`02-testing/`](./02-testing/) | Middle Loop QG-4 | human + AI | 測試策略、測試指南、API E2E、NFR baseline |
 | [`03-operations/`](./03-operations/) | Delivery Loop QG-5 | human + AI | runbook、deployment、backup/DR、QG-5 readiness、staging setup |
 | [`../contracts/`](../contracts/) | Tier 2A SSoT | runtime + AI | 跨 TS/Python 的常數與列舉 SSoT |
+| [`人工智慧文件_稽核準備_1151027/`](./人工智慧文件_稽核準備_1151027/) | ISO 42001 稽核準備 | human-primary | 第二階段稽核準備：條文對照總覽、T01～T08 技術文件、R01～R06 受稽紀錄草稿、修訂與勘誤、系統證據匯出（Word＋原稿；來源表單在 `人工智慧文件_A_1150811/`） |
 
 ## 快速導引
 

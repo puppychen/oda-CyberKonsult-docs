@@ -475,3 +475,23 @@ User Story (PRD.md)
 >
 > 本文件為 ODA Cyber Konsult 的需求追溯矩陣，串連 User Story → 功能需求 → API → 模組 → 測試 的完整鏈路。
 > 新增功能時，請同步更新對應的追溯列。
+
+## GCP 部署補齊追溯（2026-10-25）
+
+核准來源與完整條件見 [gcp-readiness.ref.md](./gcp-readiness.ref.md)，實際狀態見 [驗證紀錄](../02-testing/gcp-readiness-evidence.ai.md)。以下是部署 enabler，不新增業務角色或放寬既有驗收條件。
+
+| 條件 | 實作 | 行為證據／後續證據 |
+| --- | --- | --- |
+| GCP-AC1 完整模型／非root | RAG Dockerfile、operations.check_runtime、startup full-model check | 最終Linux映像載入／可寫與資源量測；環境解除後執行 |
+| GCP-AC2 持久物件／lease | storage.files、queue.processor、preview/review/download shared storage | SDK邊界、真HTTP兩client、PG競爭；完整queue接手回歸 |
+| GCP-AC3 50MiB直傳 | Admin directUpload/client、Nest upload controller、RAG direct_upload、015 upload_batches | File/Crypto/HTTP/真交易、實際50MiB emulator、PG六路finalize；真GCP IAM/CORS後驗 |
+| GCP-AC4 管理員 | operations/bootstrap-admin、check-credentials | 真PG空DB／競爭／不覆寫與公開密碼盤點 |
+| GCP-AC5 分段發布 | cloudbuild.*、gcp-release、.gcloudignore | 實際Bash command doubles、plan/apply guards、實際本機upload allowlist；雲端後驗 |
+| GCP-AC6 背景與恢復 | Settings、lifespan/readiness/candidate、單worker／CPU設定 | 候選無副作用、依賴故障恢復、原PG八例；正式容量另驗 |
+| GCP-AC7 WebSocket | Admin ws、API TaskGateway、RAG候選WS拒絕 | 既有session撤銷／重連回歸；多API與真CloudRun後驗 |
+| GCP-AC8 完整搬移 | operations.move_data、ownership contract、搬移runbook | 真檔案／SQLite／vector／checksum與targetguard；全bundle隔離還原及重跑演練 |
+| GCP-E1／E2 全文與身分 | review_edits、stream content、Nest actor、Cleaner reviewEdit、契約上限 | 50MiB UTF-8／SHA／權限／stream狀態測試；真完整模型與瀏覽器證據分列，不混稱 |
+| GCP-E3／E5 實際容量與取消 | ProcessDetector、TaskQueue、TaskRepository、review_edits | 真 spawn 終止／lease loss／父程序消失；真PG取消後保留容量、錯token拒絕及停止確認／逾期後接手 |
+| GCP-E4 原子發布與刪除 | review_edits.process、SourceFileDeletionService、review鎖 | SQLite uploading／queued／running刪除、舊worker拒絕、剩餘檔案可送審；原PG入庫補償保護 |
+| GCP-E6 草稿與恢復 | PagedText、FileReviewPage、reviewEdit、page identity guard | 真TanStack離線四類mutation切帳號拒絕、傳輸失敗取消／重試及原版本保留、50MiB貼上與完整草稿 |
+| GCP-E7 發布與搬移 | Alembic016、move_data、release工具、ADR-015、操作手冊 | 真PG完整014→016搬移、來源雜湊未變與重跑；最終Linux容器及GCP仍待驗證 |

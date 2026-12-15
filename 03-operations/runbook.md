@@ -101,9 +101,9 @@ pnpm --filter @oda-cyber/api prisma:plan
 cd python
 uv run --package rag-service python -m rag_service.db.migrate
 
-# 僅在備份已驗證、隔離 014 升級已通過後套用。
+# 僅在備份已驗證、隔離環境已演練升級到目前 head 後套用；值必須等於目前 head（現為 016）。
 ODA_MIGRATION_BACKUP=/absolute/path/to/verified-backup.dump \
-ODA_MIGRATION_REHEARSED=014 \
+ODA_MIGRATION_REHEARSED=016 \
 uv run --package rag-service python -m rag_service.db.migrate --apply
 ```
 

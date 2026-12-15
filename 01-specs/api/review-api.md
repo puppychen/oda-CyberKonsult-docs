@@ -1,10 +1,18 @@
+---
+audience: ai-primary
+purpose: reference
+status: in-progress
+owner: Jake
+updated: 2026-10-25
+---
+
 # 審核工作流 API 文件
 
 > **版本**: v1
 > **基礎路徑**: `/api/v1/review`
 > **服務**: NestJS API (Port 3051) → FastAPI (Port 3502)
 >
-> **使用範圍**：本 API 僅供系統管理員與資料清洗人員使用，負責管理清洗任務的審核、標籤標註、人工編輯及 RAG 知識庫匯入流程。
+> **使用範圍**：本 API 供管理員、資料清洗人員及審核人員依角色操作。清洗者編輯／送審，另一位審核者審批；原始 PII 全文不回傳此介面。
 
 ## 目錄
 
@@ -44,11 +52,12 @@ Authorization: Bearer <accessToken>
 | 角色 | 說明 |
 |------|------|
 | `admin` | 系統管理員，具備完整審核與匯入權限 |
-| `data_cleaner` | 資料清洗人員，具備審核與標註權限 |
+| `data_cleaner` | 資料清洗人員，編輯、標註與送審 |
+| `data_reviewer` | 審核人員，讀取已發布內容、逐檔審核、退回及批准；不可編輯正文 |
 
 ### 回應格式
 
-所有 REST API 回應均使用 `ApiResponse<T>` 包裝：
+清洗代理回應依各端點直接回傳上游 JSON；全文 GET 使用串流 JSON、不設定 Content-Length。下方舊版包裝範例僅供歷史參考，不可作為新客戶端契約：
 
 ```json
 {
@@ -108,7 +117,7 @@ sequenceDiagram
     API-->>Cleaner: 任務審核資訊（含所有檔案）
 
     Cleaner->>API: GET /review/{task_id}/files/{file_id}/content
-    API-->>Cleaner: 原文 vs 去識別化內容
+    API-->>Cleaner: 清洗後／已發布編輯內容（無原始 PII 全文）
 
     Note over Cleaner,RAG: 2. 標籤標註與內容調整
 
@@ -143,7 +152,7 @@ sequenceDiagram
 | 方法 | 路徑 | 說明 | 需驗證 |
 |------|------|------|--------|
 | GET | `/api/v1/review/{task_id}` | 取得任務審核資訊 | 是 |
-| GET | `/api/v1/review/{task_id}/files/{file_id}/content` | 取得檔案內容（原文 vs 去識別化） | 是 |
+| GET | `/api/v1/review/{task_id}/files/{file_id}/content` | 串流取得清洗後／已發布編輯全文 | 是 |
 | PUT | `/api/v1/review/{task_id}/files/{file_id}/content` | 更新人工編輯內容 | 是 |
 | PUT | `/api/v1/review/{task_id}/files/{file_id}/tags` | 更新檔案標籤 | 是 |
 | PUT | `/api/v1/review/{task_id}/files/{file_id}/status` | 審核檔案（批准/退回） | 是 |
@@ -273,9 +282,9 @@ curl http://localhost:3051/api/v1/review/c3d4e5f6-a7b8-9012-cdef-123456789012 \
 
 ## 檔案內容操作
 
-### 取得檔案內容（原文 vs 去識別化）
+### 取得清洗後與已發布編輯內容
 
-取得指定檔案的原始內容與去識別化後的內容，用於人工審核比對。支援顯示偵測到的實體標記位置。
+取得指定檔案的清洗後與已發布編輯內容，支援偵測實體位置。`original_content` 固定為 null，禁止回傳原始 PII 全文；背景工作尚未完成時仍回傳前一個已發布版本。
 
 - **方法**: `GET`
 - **路徑**: `/api/v1/review/{task_id}/files/{file_id}/content`
@@ -289,13 +298,32 @@ curl http://localhost:3051/api/v1/review/c3d4e5f6-a7b8-9012-cdef-123456789012 \
 |------|------|------|
 | `file_id` | `UUID` | 檔案唯一識別碼 |
 | `filename` | `string` | 原始檔案名稱 |
-| `original_content` | `string` | 原始文字內容 |
+| `original_content` | `null` | 不提供原始 PII 全文 |
 | `cleaned_content` | `string` | 去識別化後的文字內容 |
 | `edited_content` | `string \| null` | 人工編輯後的內容（尚未編輯時為 null） |
 | `entities` | `DetectedEntity[]` | 偵測到的實體列表 |
 | `tags` | `string[]` | 檔案標籤列表 |
 | `review_status` | `string` | 審核狀態（`pending` / `approved` / `rejected`） |
 | `review_note` | `string \| null` | 審核備註 |
+| `content_version` | `int` | 儲存草稿的基礎版本；舊頁面不得覆蓋新版本 |
+| `edit_job` | `object \| null` | 最新工作 ID、status、error、editor_id；無未發布正文或授權 URI |
+| `max_edit_bytes` | `int` | UTF-8 編輯文字上限，取自 contracts/review-edit.yml |
+
+### 背景全文儲存（016）
+
+前端使用下列小型 JSON 控制介面；操作者與認證 Session 由 NestJS 注入。舊同步 `PUT /content` 保留相容，但不供大檔使用，且不得繞過 pending edit 鎖。
+
+| 方法與相對路徑（接在 `/{task_id}/files/{file_id}`） | 請求／結果 |
+| --- | --- |
+| `POST /edits` | `job_id` UUID、`size`、`sha256`、`base_version`；回傳 job 狀態、transport、upload_url（機密／可 null）、uploaded |
+| `POST /edits/{job_id}/complete` | 重新驗 owner、權限、時效、實際大小／SHA／UTF-8；固定 generation 輸入保存後排隊 |
+| `POST /edits/{job_id}/upload` | 僅本機 local transport，multipart `file`，不經 JSON 全文；雲端拒絕此轉傳 |
+| `POST /edits/{job_id}/status` | 僅擁有者的工作狀態，無正文／grant |
+| `POST /edits/{job_id}/cancel` | 僅擁有者，取消上傳／排隊／執行中的儲存，已完成者回 409 |
+
+狀態：`uploading → queued → running → completed`；偵測失敗為 `failed`、取消為 `cancelled`、被新請求替代的逾期授權為 `expired`。暫時儲存失敗保留輸入與 lease，恢復後自動接手。prepare／complete 相同 UUID 可重試；同 UUID 不同描述、舊內容版本、另一筆處理中回 409；未找到或非擁有者回 404，授權逾期回 410，暫時儲存故障回 503。完成前送審／預覽／審批／同步正文修改回 409。
+
+Cleaner 以分頁控制呈現全文，完整草稿保留於同一個頁面記憶體；大量貼上攔截預設原生文字框插入，所有頁面一起計算 SHA 及儲存。輪詢工作與小型任務資訊，不定時重抓全部正文。關閉頁面會失去尚未送出的草稿，但已確認的工作持久保留；不將草稿寫入跨帳號可讀的 localStorage。
 
 #### `DetectedEntity` 結構
 

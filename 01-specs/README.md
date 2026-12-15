@@ -35,6 +35,7 @@ PRD → SRS_BUSINESS/SRS_TECHNICAL → domain-glossary/context-map
 | [`RFC-002.md`](./RFC-002.md) | human-primary | 法規／知識類型必填與治理邊界 | Approved |
 | [`RFC-003.md`](./RFC-003.md) | human-primary | 任務命名、快速改名與台灣時間 | Approved |
 | [`RFC-REGISTRY.md`](./RFC-REGISTRY.md) | human-primary | RFC 索引 | Active |
+| [`gcp-readiness.ref.md`](./gcp-readiness.ref.md) | human + AI | Cloud Run 七項補齊與完整資料搬移的核准範圍、AC 及保護邊界 | Approved / Implementing |
 | [`admin-feature-mechanisms.md`](./admin-feature-mechanisms.md) | human-primary | 管理後台六項功能的實際運作機制、規則與使用邊界 | Current |
 
 ## 子目錄

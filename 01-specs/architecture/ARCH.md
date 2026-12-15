@@ -483,6 +483,40 @@ CPU 工作移至執行緒，短 DB 交易先後檢查執行權；發布、逐檔
 
 反論是引入專用訊息佇列能提供更多派工功能，但也增加本機依賴與操作面。本批沿用 PostgreSQL；代價是 polling 與共享鎖的負擔，正式容量仍須另量測。嚴格 NLP、逐檔 fail-closed 與部分成功流程維持不變；不以較弱辨識能力換取未經確認的吞吐通過。
 
+## ADR-014：Cloud Run 直傳、不可變儲存與分段啟用
+
+**狀態**：Jake 已確認保留 Cloud Run 及必要上傳／儲存改造（2026-10-25）；本機實作與驗證進行中，真 GCP 尚未部署。
+
+**背景**：既有50 MiB上傳超過Cloud Run HTTP/1的32 MiB請求上限；本機檔案路徑／rename與SQLite不適合跨執行個體持久保存。完整中英文模型亦需高於舊POC的資源配置。
+
+**決策**：瀏覽器向私有GCS進行resumable直傳；NestJS維持JWT、目前角色及actor注入；RAG持久化owner-bound批次，驗證固定generation的實際位元組、SHA、MIME／ZIP後，單一交易寫入檔案及最終結果。重放同批次回相同IDs。來源／產物採不可變物件，DB pointer由有效lease發布；讀取者共用storage boundary。BM25及Embedding cache改用既有PostgreSQL表，搬移工具保留本機SQLite內容。
+
+Cloud Build只建置；共享正式依賴的candidate只開probes，禁止HTTP／WS業務及清洗／GDrive／collection建立；activate明確啟用背景工作，promote再切流。image digest、target UID／revision、數字secret版本、015schema與搬移／帳號／protocol2證據共同保護發布。
+
+**後果及限制**：保留完整trf模型、50MiB與既有審核分工；CPU常駐、min1與單worker作為保守起點，成本／容量仍需GCP實測。暫存grant可持續較久，但沒有有效身分不能完成確認；私有孤兒物件清理由獨立保存政策處理。物件與DB不是分散式交易，以不可變物件＋交易指標／lease fencing恢復，不依賴FUSE鎖定／rename。
+
+**替代方案**：常駐VM可保留multipart，但增加主機維運責任；Jake已選擇Cloud Run。縮小50MiB或改小模型不符合已確認需求。未發現其他需要捏造的反論。
+
+**追溯**：[核准AC](../gcp-readiness.ref.md)、[驗證紀錄](../../02-testing/gcp-readiness-evidence.ai.md)、[部署](../../03-operations/gcp-deployment.md)、[完整搬移](../../03-operations/gcp-data-migration.md)。
+
+## ADR-015：持久全文編輯與可終止的模型運算
+
+**狀態**：Jake 已確認「需要完整編輯，採背景儲存與重新偵測」（2026-10-25）。實作與驗證進行中；排隊後登入身分撤銷的發布政策仍待確認，不視為既定需求。
+
+**背景**：1 MiB 全文編輯已遇到同步 JSON 請求 413；原生大文字欄位亦無法穩定操作整份內容。只取消 `asyncio.to_thread()` 的等待，不會停止執行中的完整模型，可能在釋放名額後累積運算。
+
+**決策**：編輯內容由私有物件儲存傳送，以大小、SHA、UTF-8、基準版本及操作者驗證。新增 `review_edits` 持久工作，與初次清洗共用 PostgreSQL 派工容量。發布時在 Task／Edit 鎖保護下，同時更新全文、版本、實體、統計與稽核；偵測失敗或來源刪除保留前版。來源邏輯刪除交易會取消工作並清除編輯指標，避免阻塞同批其他檔案。
+
+完整中英文模型改由可重用的 spawn 子程序執行；初次清洗、背景編輯、同步相容編輯及預覽共用同一模型程序。取消或續期失敗會終止並回收子程序後才釋放本機容量。取消交易先保留未到期的資料庫容量預約，收到舊持有者已停止的確認後才釋放；續期每 5 秒執行、單次最多 3 秒，原 lease 維持 30 秒。父程序異常消失時，子程序監測父程序並退出。這不是新的吞吐承諾。
+
+Cleaner 分頁顯示／編輯內容，大量貼上仍保留整份草稿；全文讀取採串流 JSON。離線 mutation 保存提交當下的身分與版本，切換帳號後拒絕重播；失敗重新取得工作狀態，提供取消／重試且不覆蓋草稿。
+
+**遷移與復原**：Alembic `016` 新增工作、內容版本及指標；發布工具的 schema 門檻由 ADR-014 的 `015` 前進至 `016`。完整搬移支援 `014`／`015` 來源，先清空進行中的編輯。復原採往前修復，不回退至不認識編輯鎖的舊服務。
+
+**反論及限制**：保留運算執行緒並等待結束可減少程序管理，但無法即時停止完整模型，也難以保證其他程序接手時的實際容量，因此採程序隔離。子程序重建會重新載入模型，IPC 亦增加記憶體複製；最終 Linux 容器與真 GCP 資源仍須實測。沒有變更完整模型或 50 MiB 上傳需求。
+
+**追溯**：[E1–E7](../gcp-readiness.ref.md)、[驗證紀錄](../../02-testing/gcp-readiness-evidence.ai.md)、[部署操作](../../03-operations/gcp-deployment.md)。
+
 ## ADR 索引
 
 | ADR | 標題 | 狀態 | 相關 FR |
@@ -500,6 +534,8 @@ CPU 工作移至執行緒，短 DB 交易先後檢查執行權；發布、逐檔
 | ADR-011 | Contracts as Code 跨層常數 SSoT | Accepted | FR-02, 全域 |
 | ADR-012 | 共享資料庫的遷移所有權防護 | Accepted | 全域資料保護 |
 | ADR-013 | PostgreSQL 持久清洗派工與執行權隔離 | Accepted | FR-04, FR-09, FR-18 |
+| ADR-014 | Cloud Run 直傳、不可變儲存與分段啟用 | Accepted，實作驗證中 | FR-04, FR-05, FR-09, FR-18 |
+| ADR-015 | 持久全文編輯與可終止的模型運算 | Accepted，政策分支及驗證待完成 | FR-04, FR-09, FR-18 |
 
 ---
 

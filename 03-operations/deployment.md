@@ -7,6 +7,8 @@ owner: ODA Cyber Konsult
 
 # 部署與維運指南
 
+> **2026-10-25 GCP 發布入口**：本機穩定性版本後的 GCP 操作，請使用 [GCP 部署操作手冊](./gcp-deployment.md)。該手冊包含完整模型、50 MB 上傳與 Cloud Run 限制、持久儲存、共同遷移、認證協定切換及復原。本文其他 VM／Compose 舊範例不是目前 GCP 正式環境的已驗證命令；下方 `011`／`012` 降版段落僅供歷史查核，不適用已到 `014`／`015` 的資料庫。
+
 ## 部署架構
 
 ```
@@ -148,7 +150,7 @@ volumes:
 
 搭配：
 - **Cloud SQL** (PostgreSQL 17)：替代本地 PostgreSQL
-- **GCE 或 Cloud Run**：運行 Qdrant（需持久化 volume）
+- **GCE**：Qdrant 使用持久磁碟；本專案不採 Cloud Run 暫存檔案系統保存向量資料。
 
 ### 方式 C：VM 直接部署
 
@@ -176,22 +178,16 @@ cd python && uv run gunicorn rag_service.api.main:app \
 
 ## 資料庫遷移（正式環境）
 
-資料庫 migration 應以單次 release job 執行，不要讓每個 API／RAG replica 在啟動時各自執行。先備份 PostgreSQL，再依序套用 Prisma 與 Alembic；應用程式部署後再驗證版本。
+資料庫 migration 應由單一操作者在有完整 repo、Node／pnpm、Python／uv 及正確私有網路的受控環境執行，不要讓每個 API／RAG replica 在啟動時各自執行。依 [GCP 手冊第 4 節](./gcp-deployment.md) 先完成一致備份、隔離還原及基線檢查，再使用共同入口；不能把下列檢查通過當成實際遷移已完成。
 
 ```bash
-# Prisma — 從 monorepo 根目錄執行 deploy（不產生新遷移）
-pnpm exec dotenv -e .env.production -- pnpm --filter @oda-cyber/api exec prisma migrate deploy
-
-# Alembic — 套用所有待套遷移
-cd python/rag-service && uv run alembic upgrade head
+# repo 根目錄；由受控環境注入遷移專用 RAG_DATABASE_URL
+node scripts/prisma-migrate.mjs check
+cd python
+uv run --package rag-service -m rag_service.db.migrate
 ```
 
-Docker Compose 環境使用映像內既有 CLI：
-
-```bash
-docker compose -f docker/docker-compose.prod.yml run --rm api ./node_modules/.bin/prisma migrate deploy
-docker compose -f docker/docker-compose.prod.yml run --rm rag-service alembic upgrade head
-```
+確認演練成功後才依手冊提供 `ODA_MIGRATION_BACKUP`、`ODA_MIGRATION_REHEARSED`（值必須等於目前 head，現為 `016`）與 `--apply`。目前 API runtime 不含 Prisma 開發 CLI，RAG runtime 缺共同入口需要的 Node／pnpm 與 root scripts，不可假定可在這兩個容器直接執行共同遷移。`014` 為往前修復，不執行 downgrade／reset／示範 seed。
 
 ### Prisma 0010：移除 SearXNG 本機預設值
 

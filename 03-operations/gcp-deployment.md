@@ -1,1205 +1,428 @@
 ---
 audience: both
 purpose: runbook
-status: draft
+status: review
 owner: ODA Cyber Konsult
-updated: 2026-08-05
+updated: 2026-12-15
 ---
 
-# GCP 部署設置指南（Console 操作版）
+# GCP 部署操作手冊
 
-## TL;DR
+**部署方向已確認：沿用 `cyberkonsult`／`asia-east1`、保留 Cloud Run，完整搬移本機資料。** 上線前補齊完整模型、持久物件儲存、50 MiB 直傳、管理員初始化、分段發布、常駐工作與 WebSocket；本機實作及客觀驗證完成後，才進行真 GCP 操作。
 
-本文件帶您用 **Google Cloud Console 網頁介面**（不需打指令）把 CyberKonsult 部署到 GCP。
+本手冊與 [資料搬移操作](./gcp-data-migration.md) 配套使用。需求與驗證契約見 [GCP 補齊範圍](../01-specs/gcp-readiness.ref.md)。本機品質完成、人工驗收、正式部署及雲端穩定性證據分開記錄；原三組人工待驗不會因程式測試通過而自動驗收。GDrive 維持停用。
 
-| 項目 | 結論 |
-|------|------|
-| 資料落地 | **全部留在您自己的 GCP 專案內**（Qdrant 自架、Cloud SQL 私有 IP） |
-| 部署區域 | `asia-east1`（台灣彰化）——台灣使用者延遲最低 |
-| 預估月費 | **約 US$100～110** |
-| 需要改程式碼 | **有一項**：BM25／Embedding 快取改為支援 PostgreSQL（由開發方負責，見第 6 章） |
-| 完成時間 | 基礎設施約 3～4 小時；含程式碼改動約 5～7 個工作天 |
+## 1. 操作順序與七項補齊
 
-> **為什麼要改程式碼**：Cloud Run 是「無狀態」服務，容器隨時會被回收重建。目前 BM25 關鍵字索引存在本地 SQLite 檔案，放到 Cloud Run 上會因多個執行個體同時寫入而損毀。這是唯一必須改的地方，其餘（檔案上傳、Qdrant、資料庫）都只需調整設定值。
+依序完成：**固定版本及本機檢查 → 查核 GCP 既有資源 → 隔離演練 → 停寫與一致備份 → 新空目標 DB 還原／016 升級 → 檔案與索引轉換 → 候選探針 → 明確啟用背景工作 → 切換流量 → 發布三前端 → 真實 GCP 全流程及故障驗證。**
 
----
+| 項目 | 本次實作 | 正式切換前的必要證據 |
+| --- | --- | --- |
+| 完整模型／容器 | 固定中英文 `*_trf` 3.8.0、CPU torch、libmagic、非 root 與可寫暫存目錄；缺能力拒絕啟動 | 最終 Linux 映像實際載入及中英文清洗、資源量測 |
+| 檔案持久性 | 私有 GCS SDK、不可變物件與 generation 參照；過期 lease 不得發布 DB pointer | 跨程序／revision 讀取、斷線重試、接手後產物一致 |
+| 50 MiB 上傳 | 前端直傳 resumable session，NestJS 驗 JWT／角色並注入身分，RAG 確認實際總量與 SHA 後單一交易建立；本機保留 multipart | 真 GCS CORS／IAM、50 MiB 邊界、取消／過期／換帳號、防重複 |
+| 首位管理員 | `bootstrap-admin` 只接受空 DB，強制改密碼並留稽核；另有唯讀公開 demo 密碼檢查 | 既有搬移使用者不覆寫，啟用管理員及密碼檢查通過 |
+| 建置／發布 | Cloud Build 僅建置與推送；`gcp-release.mjs` 分 candidate、activate、promote，預設只印計畫 | 固定 digest／secret 數字版本、目標 UID／revision、schema 與資料證據 |
+| 持續工作 | 單一 Gunicorn／清洗 worker；RAG min 1、常駐 CPU；共用正式依賴的 candidate 只開 probes，無清洗／同步副作用 | 實際 CPU／RAM、儲存故障恢復、候選與啟用版本行為 |
+| 多 API 連線 | Admin 與 API Socket.IO 強制 websocket-only，保留 session／角色撤銷檢查 | 斷線、token 輪換及換執行個體重連 |
 
-## 部署架構
+Cloud Run 的 HTTP/1 請求上限為 32 MiB，故大檔不經 API 中繼；WebSocket 仍需 HTTP/1。不可為了上傳改成整條服務 HTTP/2。參考 [配額](https://docs.cloud.google.com/run/quotas) 與 [WebSocket](https://docs.cloud.google.com/run/docs/triggering/websockets)。
 
-```
-                        使用者瀏覽器
-                     ┌───────┴────────┐
-                 取得畫面          呼叫 API
-                     │            （跨網域，需 CORS）
-      ┌──────────────▼───────────────┐      │
-      │  Firebase Hosting（含 CDN）   │      │
-      │  ├ Chatbot 聊天介面           │      │
-      │  ├ Admin 管理後台             │      │
-      │  └ Cleaner 清洗審核           │      │
-      └──────────────────────────────┘      │
-                                             ▼
-┌─ 您的 GCP 專案（asia-east1）────────────────────────────────┐
-│                                                             │
-│  ┌── Cloud Run ─────────────────────────────────────────┐   │
-│  │  oda-api（NestJS）    對外開放，靠 JWT 保護           │   │
-│  │  oda-rag（FastAPI）   僅限內部                        │   │
-│  │  oda-searxng          僅限內部                        │   │
-│  └────────┬──────────────────┬──────────────────────────┘   │
-│           │ Direct VPC Egress（走內部網路）                  │
-│           ▼                  ▼                              │
-│  ┌────────────────┐   ┌──────────────────────┐              │
-│  │  Cloud SQL     │   │  GCE 虛擬機（無外網）  │              │
-│  │  PostgreSQL 17 │   │  └ Qdrant 向量資料庫  │              │
-│  │  （私有 IP）    │   │        │              │              │
-│  │  ├ 主業務資料表 │   │        ▼              │              │
-│  │  ├ 清洗資料表   │   │  持久磁碟 30GB        │              │
-│  │  └ BM25 索引 ★ │   │  （每日自動快照）      │              │
-│  └────────────────┘   └──────────────────────┘              │
-│                                                             │
-│  Cloud Storage 儲存桶（掛載進 oda-rag）                       │
-│  └ 上傳檔案 / 清洗產出 / 暫存                                 │
-│                                                             │
-│  Secret Manager（機密）  Artifact Registry（映像檔）          │
-└─────────────────────────────────────────────────────────────┘
-```
+**執行邊界：** 本機修正與工具已授權；雲端資源變更、真實資料傳輸、正式切流與新增外部模型用量，仍依具體操作內容授權。任何未完成的容器／資料／GCP 驗證均不得寫成已通過。
 
-★ = 本次需要改程式碼的部分
+## 2. 確認部署目標與盤點
 
----
+### 2.1 由環境負責人填妥
 
-## 事前準備
+| 欄位 | 既有文件中的設定／本次狀態 |
+| --- | --- |
+| GCP 專案 | `cyberkonsult`；本次尚未向雲端查證，不代表資源已存在或名稱可重新建立 |
+| 區域／可用區 | `asia-east1` 已確認沿用；可用區以既有資源實際設定查核 |
+| 部署型態 | 已確認：Cloud Run＋完整本機資料搬移；隔離演練用獨立資料資源 |
+| 前端網站 | Chatbot `cyberkonsult`、Admin `cyberkonsult-admin`、Cleaner `cyberkonsult-cleaner`；依 `.firebaserc`，實際所有權待查核 |
+| 網路／子網路 | 原規劃 `oda-vpc`、`oda-subnet-main`、`oda-subnet-run`；以實際資源為準 |
+| 服務名稱 | 正式原規劃 `oda-api`、`oda-rag`、`oda-searxng`；預備環境必須用不同名稱與資料資源 |
+| 資料庫 | 原規劃 `oda-cyber-db`／`oda_cyber`；PG 版本以實際為準，本機 PG 16.2 的證據不等於 PG 17 已驗證 |
+| 資料是否搬移 | 已確認完整搬移，含使用者、對話、原始檔／產物、向量、SQLite BM25 及 cache；真實傳輸另經操作授權 |
+| 外部模型 | 須填 LLM／Embedding 供應商、模型、維度、資料外送範圍與測試額度；本機既有額度不視為新的雲端測試授權 |
+| 維護與復原 | 填停寫時間、發布人、故障聯絡人、可接受中斷及資料遺失時間；尚未核准正式 SLA |
 
-### 您需要具備
-
-| 項目 | 說明 |
-|------|------|
-| Google 帳號 | 需可建立 GCP 專案與綁定帳單 |
-| 帳單帳戶 | 已啟用付款方式（新用戶有 US$300 試用額度） |
-| 權限 | 專案的「擁有者（Owner）」角色 |
-| 本機環境 | 需安裝 Node.js 22+ 與 pnpm（僅用於前端建置與部署） |
-
-### 命名規範（本文件統一使用）
-
-建議照抄，之後每章的截圖與說明才對得上。
-
-| 資源 | 名稱 | 說明 |
-|------|------|------|
-| 專案 ID | `cyberkonsult` | 可自訂，全球唯一 |
-| 區域 | `asia-east1` | 台灣彰化 |
-| 可用區 | `asia-east1-b` | 虛擬機所在 |
-| 虛擬私有雲 | `oda-vpc` | 內部網路 |
-| 子網路（虛擬機用） | `oda-subnet-main` | `10.10.0.0/24` |
-| 子網路（Cloud Run 用） | `oda-subnet-run` | `10.10.1.0/26` |
-| 資料庫執行個體 | `oda-cyber-db` | Cloud SQL |
-| 虛擬機 | `oda-qdrant` | 向量資料庫主機 |
-| 儲存桶 | `cyberkonsult-storage` | 需全球唯一 |
-| 映像檔倉庫 | `cyber-konsult` | Artifact Registry |
-
-### 進度檢查表
-
-每完成一章請回來打勾，避免遺漏。
-
-- [ ] 第 1 章：專案與 API
-- [ ] 第 2 章：虛擬私有雲
-- [ ] 第 3 章：Cloud SQL 資料庫
-- [ ] 第 4 章：Qdrant 虛擬機
-- [ ] 第 5 章：儲存桶與機密
-- [ ] 第 6 章：程式碼調整（開發方）
-- [ ] 第 7 章 7-1～7-3：容器映像建置（首次手動）
-- [ ] 第 8 章：Cloud Run 部署
-- [ ] **第 7 章 7-4**：回頭設定自動化建置與部署 ← 順序不可提前
-- [ ] 第 9 章：前端部署
-- [ ] 第 10 章：驗證與維運
-
-> ⚠️ 第 7-4 章刻意排在第 8 章之後。自動化的最後一步是「更新既有服務的映像」，服務必須先存在才有意義。
-
----
-
-## 第 1 章：建立專案與啟用 API
-
-### 1-1 建立專案
-
-1. 開啟 [Google Cloud Console](https://console.cloud.google.com)
-2. 點畫面頂端的**專案選擇器**（網址列下方的下拉選單）
-3. 點右上角「**新增專案**（New Project）」
-4. 填寫後按「**建立**」：
-
-| 欄位 | 填入值 |
-|------|--------|
-| 專案名稱 | `ODA Cyber Konsult` |
-| 專案 ID | `cyberkonsult`（記下來，後面會一直用到） |
-| 位置 | 選您的組織，或「無機構」 |
-
-5. 建立後，**確認畫面頂端已切換到這個新專案**
-
-### 1-2 綁定帳單帳戶
-
-1. 左側 ☰ 導覽選單 → 「**帳單**（Billing）」
-2. 若顯示「此專案沒有帳單帳戶」→ 點「**連結帳單帳戶**」
-3. 選擇您的帳單帳戶 → 「**設定帳戶**」
-
-> ⚠️ 沒有綁定帳單，後續所有服務都無法建立。
-
-### 1-3 啟用必要的 API
-
-需要啟用 9 個 API。逐一操作較慢，建議用批次方式：
-
-1. 左側 ☰ → 「**API 和服務**（APIs & Services）」→「**已啟用的 API 和服務**」
-2. 點上方「**+ 啟用 API 和服務**」
-3. 在搜尋框逐一輸入下列名稱，點進去後按「**啟用**」：
-
-| # | API 名稱 | 用途 |
-|---|---------|------|
-| 1 | Cloud Run Admin API | 部署容器服務 |
-| 2 | Cloud SQL Admin API | 建立資料庫 |
-| 3 | Compute Engine API | 建立 Qdrant 虛擬機 |
-| 4 | Artifact Registry API | 存放容器映像檔 |
-| 5 | Cloud Build API | 建置容器映像檔 |
-| 6 | Secret Manager API | 存放機密設定 |
-| 7 | Service Networking API | Cloud SQL 私有連線 |
-| 8 | Cloud Storage API | 檔案儲存 |
-| 9 | Cloud Logging API | 記錄與監控 |
-
-> 💡 每個 API 啟用需 30～60 秒，可同時開多個分頁加速。
-
-### 1-4 驗證
-
-左側 ☰ →「API 和服務」→「已啟用的 API 和服務」，確認上表 9 項都在清單中。
-
----
-
-## 第 2 章：建立虛擬私有雲
-
-> **為什麼需要**：讓 Cloud Run、資料庫、Qdrant 在**私有網路內互通**，資料庫與 Qdrant 完全不對外開放，只有 Cloud Run 進得去。
-
-### 2-1 建立虛擬私有雲網路
-
-1. 左側 ☰ →「**VPC 網路**」→「**VPC 網路**」
-2. 點上方「**建立 VPC 網路**」
-3. 填寫：
-
-| 欄位 | 填入值 |
-|------|--------|
-| 名稱 | `oda-vpc` |
-| 子網路建立模式 | 選「**自訂**（Custom）」 |
-
-4. 在「**新的子網路**」區塊填第一個子網路：
-
-| 欄位 | 填入值 |
-|------|--------|
-| 名稱 | `oda-subnet-main` |
-| 區域 | `asia-east1` |
-| IPv4 範圍 | `10.10.0.0/24` |
-| 專用 Google 存取權 | **開啟（On）** |
-
-5. 點「**新增子網路**」，填第二個（給 Cloud Run 用）：
-
-| 欄位 | 填入值 |
-|------|--------|
-| 名稱 | `oda-subnet-run` |
-| 區域 | `asia-east1` |
-| IPv4 範圍 | `10.10.1.0/26` |
-| 專用 Google 存取權 | **開啟（On）** |
-
-6. 其餘保持預設，點「**建立**」
-
-> ⚠️ `oda-subnet-run` 的網段**必須是 /26 或更大**，這是 Cloud Run Direct VPC egress 的硬性要求。
-
-### 2-2 建立防火牆規則
-
-允許 Cloud Run 存取 Qdrant 的 6333 連接埠。
-
-1. 左側 ☰ →「**VPC 網路**」→「**防火牆**」
-2. 點「**建立防火牆規則**」
-3. 填寫：
-
-| 欄位 | 填入值 |
-|------|--------|
-| 名稱 | `allow-internal-qdrant` |
-| 網路 | `oda-vpc` |
-| 優先順序 | `1000` |
-| 流量方向 | **輸入（Ingress）** |
-| 目標 | 「**指定的目標標記**」 |
-| 目標標記 | `qdrant` |
-| 來源篩選器 | 「**IPv4 範圍**」 |
-| 來源 IPv4 範圍 | `10.10.0.0/16` |
-| 通訊協定和通訊埠 | 勾「**指定的通訊協定和通訊埠**」→ 勾 **TCP** → 填 `6333` |
-
-4. 點「**建立**」
-
-> 這條規則的意思：**只有** `10.10.x.x` 內部網段（也就是您的 Cloud Run 與虛擬機）能連 Qdrant，外部網際網路完全打不到。
-
-### 2-3 保留私有服務連線範圍
-
-Cloud SQL 使用私有 IP 時需要這一步。
-
-> ⚠️ **這個功能不在左側選單裡**。必須先點進 `oda-vpc` 這個網路的詳細頁，上方分頁列才會出現「私人服務連線」。停在網路清單頁是找不到的。
-
-1. 左側 ☰ →「**虛擬私有雲網路**」→「**虛擬私有雲網路**」（清單頁）
-2. **點網路名稱 `oda-vpc`** 進入詳細頁（不是勾選前面的核取方塊）
-3. 切到上方分頁列的「**私人服務連線**」
-4. 子分頁「**已分配給服務的 IP 範圍**」→ 點「**分配 IP 範圍**」
-5. 填寫：
-
-| 欄位 | 填入值 |
-|------|--------|
-| 名稱 | `google-managed-services-oda-vpc` |
-| IP 範圍 | 選「**自動**」，前置長度填 `16` |
-
-6. 點「**分配**」
-7. 切到子分頁「**與服務的私人連線**」→ 點「**建立連線**」
-8. 「已指派的分配」勾選剛才建立的那筆 → 點「**連線**」（背景建立 VPC peering，需 1～3 分鐘）
-
-> 💡 **Console 介面若又改版，改用等價指令**（`gcloud` 參數比 UI 穩定得多）：
->
-> ```bash
-> # 對應步驟 4~6：分配 IP 範圍
-> gcloud compute addresses create google-managed-services-oda-vpc \
->   --global \
->   --purpose=VPC_PEERING \
->   --prefix-length=16 \
->   --network=oda-vpc \
->   --project=<你的專案 ID>
->
-> # 對應步驟 7~8：建立私人連線
-> gcloud services vpc-peerings connect \
->   --service=servicenetworking.googleapis.com \
->   --ranges=google-managed-services-oda-vpc \
->   --network=oda-vpc \
->   --project=<你的專案 ID>
-> ```
->
-> 前提是第 1-3 章的 **Service Networking API** 已啟用，否則第二道指令會直接失敗。
-
-### 2-4 驗證
-
-- VPC 網路清單中有 `oda-vpc`，底下有 2 個子網路
-- 防火牆清單中有 `allow-internal-qdrant`
-- 進入 `oda-vpc` 詳細頁 →「私人服務連線」分頁 →「與服務的私人連線」子分頁，狀態顯示為「**已連線**」
-
-  或用指令確認（有輸出 `servicenetworking-googleapis-com` 即成功）：
-
-  ```bash
-  gcloud services vpc-peerings list --network=oda-vpc --project=<你的專案 ID>
-  ```
-
----
-
-## 第 3 章：建立 Cloud SQL 資料庫
-
-### 3-1 建立執行個體
-
-1. 左側 ☰ →「**SQL**」→ 點「**建立執行個體**」
-2. 選「**PostgreSQL**」
-3. 填寫基本設定：
-
-| 欄位 | 填入值 |
-|------|--------|
-| 執行個體 ID | `oda-cyber-db` |
-| 密碼 | 點「**產生**」自動產生強密碼，**務必立刻複製存好** |
-| 資料庫版本 | `PostgreSQL 17`（若無此選項用 16） |
-| Cloud SQL 版本 | **Enterprise** |
-| 預設設定 | 選「**沙箱／開發**（Sandbox）」 |
-| 區域 | `asia-east1`（台灣） |
-| 可用區可用性 | **單一可用區**（POC 用；正式營運改「多可用區」） |
-
-4. 展開「**自訂執行個體**」，調整：
-
-| 區塊 | 設定 |
-|------|------|
-| 機器設定 | 共用核心 → **1 vCPU、1.7 GB**（db-g1-small） |
-| 儲存空間 | SSD、**20 GB**、勾「**啟用自動增加儲存空間**」 |
-| **連線** | ⚠️ 勾選「**私人 IP**」；**取消勾選「公開 IP」** |
-| 網路（私人 IP 下方） | 選 `oda-vpc` |
-| 資料備份 | 勾「**自動備份**」，時間設 `03:00`，保留 `7` 天 |
-| 資料保護 | 勾「**啟用刪除防護**」 |
-
-5. 點「**建立執行個體**」（需等 5～10 分鐘）
-
-> ⚠️ **一定要取消「公開 IP」**。這是確保資料庫不對外曝露的關鍵設定。
-
-### 3-2 建立資料庫與使用者
-
-執行個體建好後：
-
-1. 點進 `oda-cyber-db` → 左側「**資料庫**」→「**建立資料庫**」
-
-| 欄位 | 填入值 |
-|------|--------|
-| 資料庫名稱 | `oda_cyber` |
-
-2. 左側「**使用者**」→「**新增使用者帳戶**」
-
-| 欄位 | 填入值 |
-|------|--------|
-| 使用者名稱 | `oda_app` |
-| 密碼 | 產生強密碼並**存好** |
-
-### 3-3 記下私有 IP
-
-在執行個體「**總覽**」頁面找到「**私人 IP 位址**」（形如 `10.20.x.x`），**記下來**，第 5 章與第 8 章會用到。
-
-### 3-4 驗證
-
-| 檢查項 | 預期結果 |
-|--------|---------|
-| 執行個體狀態 | 綠色勾勾「可執行」 |
-| 連線設定 | 只有私人 IP，**沒有**公開 IP |
-| 資料庫清單 | 有 `oda_cyber` |
-| 使用者清單 | 有 `oda_app` |
-
----
-
-## 第 4 章：建立 Qdrant 虛擬機
-
-> **為什麼 Qdrant 不放 Cloud Run**：Qdrant 是有狀態的資料庫，需要常駐記憶體索引與持久磁碟。Cloud Run 的容器隨時會被回收、磁碟不保留，放上去資料會遺失。
-
-### 4-1 建立資料磁碟
-
-先建立**獨立的資料磁碟**（與開機碟分開，虛擬機重建時資料不會消失）。
-
-1. 左側 ☰ →「**Compute Engine**」→「**磁碟**」→「**建立磁碟**」
-2. 填寫：
-
-| 欄位 | 填入值 |
-|------|--------|
-| 名稱 | `oda-qdrant-data` |
-| 類型 | **區域性**（Zonal） |
-| 區域／可用區 | `asia-east1` / `asia-east1-b` |
-| 磁碟來源類型 | **空白磁碟** |
-| 磁碟類型 | **平衡永久磁碟**（Balanced persistent disk） |
-| 大小 | `30` GB |
-
-3. 點「**建立**」
-
-### 4-2 建立虛擬機
-
-1. 左側 ☰ →「**Compute Engine**」→「**VM 執行個體**」→「**建立執行個體**」
-2. 基本設定：
-
-| 欄位 | 填入值 |
-|------|--------|
-| 名稱 | `oda-qdrant` |
-| 區域／可用區 | `asia-east1` / `asia-east1-b` |
-| 機器系列 | **E2** |
-| 機器類型 | **e2-medium**（2 vCPU、4 GB） |
-
-3. 「**開機磁碟**」→ 點「**變更**」：
-
-| 欄位 | 填入值 |
-|------|--------|
-| 作業系統 | **Container-Optimized OS** |
-| 版本 | 最新的 stable |
-| 開機磁碟類型 | 平衡永久磁碟 |
-| 大小 | `20` GB |
-
-4. 展開「**進階選項**」→「**磁碟**」→ 點「**附加現有磁碟**」→ 選 `oda-qdrant-data`，模式選「**讀取／寫入**」
-
-5. 展開「**進階選項**」→「**網路**」：
-
-| 欄位 | 填入值 |
-|------|--------|
-| 網路標記 | `qdrant`（對應第 2-2 章的防火牆規則） |
-| 網路介面 → 網路 | `oda-vpc` |
-| 網路介面 → 子網路 | `oda-subnet-main` |
-| 網路介面 → 外部 IPv4 位址 | **臨時**（暫時保留，設定完成後移除） |
-
-6. 展開「**進階選項**」→「**管理**」→ 在「**自動化**（啟動指令碼）」欄位貼上：
+所有命令使用 Bash。下列變數只是範例；在**獨立發布工作目錄**設定實際值，每次都明確指定 `--project`，避免依賴目前登入的預設專案。
 
 ```bash
-#!/bin/bash
-# 格式化並掛載資料磁碟（僅首次執行時格式化）
-DISK=/dev/disk/by-id/google-persistent-disk-1
-MOUNT=/mnt/qdrant
-mkdir -p $MOUNT
-if ! blkid $DISK; then
-  mkfs.ext4 -m 0 -F -E lazy_itable_init=0,lazy_journal_init=0,discard $DISK
-fi
-mount -o discard,defaults $DISK $MOUNT
-mkdir -p $MOUNT/storage
-
-# 啟動 Qdrant 容器（開機自動重啟）
-docker run -d \
-  --name qdrant \
-  --restart always \
-  -p 6333:6333 -p 6334:6334 \
-  -v $MOUNT/storage:/qdrant/storage \
-  qdrant/qdrant:latest
+set -euo pipefail
+export PROJECT_ID='填入已確認的專案ID'
+export REGION='asia-east1'
+export ZONE='asia-east1-b'
+export REPOSITORY='cyber-konsult'
+export API_SERVICE='填入API服務名稱'
+export RAG_SERVICE='填入RAG服務名稱'
+export SEARCH_SERVICE='填入搜尋服務名稱'
+export NETWORK='oda-vpc'
+export RUN_SUBNET='oda-subnet-run'
+export DATA_BUCKET='填入該環境的私有儲存桶名稱'
+export SQL_INSTANCE='填入該環境的CloudSQL執行個體名稱'
+export QDRANT_VM='填入Qdrant虛擬機名稱'
 ```
 
-7. 點「**建立**」
+### 2.2 操作者先查核，不立即建立同名資源
 
-### 4-3 確認 Qdrant 正常運作
-
-1. 在 VM 執行個體清單，點 `oda-qdrant` 右側的「**SSH**」按鈕（開啟瀏覽器終端機）
-2. 等 1～2 分鐘讓啟動指令碼跑完，然後輸入：
+在部署授權後，用有讀取權限的帳號執行；本次編寫手冊未執行這些雲端查詢。
 
 ```bash
-docker ps
-curl http://localhost:6333/healthz
+gcloud auth list --filter=status:ACTIVE --format='value(account)'
+gcloud projects describe "$PROJECT_ID" --format='value(projectId,projectNumber)'
+gcloud services list --enabled --project="$PROJECT_ID" --format='value(config.name)'
+gcloud run services list --project="$PROJECT_ID" --region="$REGION"
+gcloud sql instances list --project="$PROJECT_ID"
+gcloud compute instances list --project="$PROJECT_ID"
+gcloud artifacts repositories list --project="$PROJECT_ID" --location="$REGION"
+gcloud storage buckets describe "gs://$DATA_BUCKET" --project="$PROJECT_ID"
+gcloud builds triggers list --project="$PROJECT_ID" --region="$REGION"
+firebase hosting:sites:list --project "$PROJECT_ID"
 ```
 
-3. 預期看到 `qdrant` 容器在執行中，健康檢查回應正常
-4. **記下虛擬機的內部 IP**（形如 `10.10.0.x`），第 8 章要用
+有使用 global 區域的舊 Cloud Build 觸發器，也需另查該區域。確認哪些 branch／tag 會直接部署、建置服務帳戶、目的專案及服務名稱。不要執行 `firebase deploy --dry-run` 充當唯讀盤點；本機 CLI 說明指出它仍可能啟用 API。
 
-### 4-4 移除外部 IP（強化安全）
+**成功判斷**：專案 ID、服務、資料庫、儲存桶、網站與責任人全部能對應。缺資源進第 3 節；查到正式資源則保留，不照新建流程覆蓋。
 
-映像檔已下載完成，可移除對外連線能力。
+## 3. 建立或補齊 GCP 基礎資源
 
-1. VM 執行個體清單 → 點 `oda-qdrant` →「**編輯**」
-2. 找到「**網路介面**」→ 展開 → 「**外部 IPv4 位址**」改為「**無**」
-3. 點「**儲存**」
+本節由維運在 Console 操作。建立資源會產生費用；已有資源只檢查差異。先在頁面頂端確認專案 ID。
 
-> 移除後虛擬機無法連外網（也無法更新 Qdrant 版本）。日後要更新時，暫時加回外部 IP 即可。
+### 3.1 資源建立順序
 
-### 4-5 設定每日自動快照
+| 順序／Console 位置 | 操作方式 | 成功判斷 |
+| --- | --- | --- |
+| 1. 帳單、API 和服務 | 確認帳單及預算通知；啟用 Run、Cloud Build、Artifact Registry、Compute、SQL Admin、Service Networking、Secret Manager、Storage、Logging、Monitoring API；Firebase Hosting 依第 7 節設定 | API 啟用，區域 CPU／記憶體配額足夠；預算通知不等於硬性費用上限 |
+| 2. VPC 網路 | 自訂 VPC；建立 VM 子網路及 Cloud Run 子網路，後者至少 `/26`；開啟 Private Google Access，確認不與既有網段重疊 | Run 可到 SQL 私有 IP、Qdrant VM；不對網際網路開放 5432／6333／6334 |
+| 3. 私人服務連線 | VPC 詳細頁 → 私人服務連線，配置不重疊的保留範圍並連接 Service Networking | Cloud SQL 可選此 VPC 私有 IP |
+| 4. Cloud SQL → 建立執行個體 | 選 PostgreSQL，版本與還原演練一致；私有 IP、刪除保護、磁碟自動增加、備份及時間點復原。正式 HA 是否啟用依可接受中斷與預算決定 | 記錄私有 IP、PG 版本、備份保留、PITR 視窗及 HA 狀態；不是看到 Ready 就算還原已驗 |
+| 5. SQL 資料庫／使用者 | 各環境獨立 DB；應用程式使用受限帳號，遷移使用另有 DDL 權限的帳號；連線強制 TLS 時配置相容的用戶端／連接器 | Prisma 與 SQLAlchemy 各自連線測試成功，不因 TLS 設定不同而只有其中一端可用 |
+| 6. Compute Engine → VM 與磁碟 | 建 Qdrant 專用 Linux VM、獨立持久磁碟及服務帳戶。只在確認全新空磁碟後初始化檔案系統，再固定掛載與設定開機掛載 | 重啟 VM 後磁碟仍在，資料目錄沒有落在容器暫存層；不對既有磁碟執行格式化 |
+| 7. Qdrant 容器 | 使用已驗證版本／digest，掛 `/qdrant/storage` 至資料磁碟，設定 API key、restart policy、快照及日誌輪替；私有 VM 的映像下載與更新需有 NAT 或受控出口 | 從 VPC 內驗證 collection 的維度／筆數、key 拒絕與快照還原；不自行建立不同維度的同名 collection |
+| 8. Cloud Storage → 值區 | 建環境專用私有桶，啟用統一存取權與禁止公開存取；依資料保存政策設定 soft delete／版本保存及成本；上傳與清洗產出一併保護 | RAG 服務帳戶可以讀寫，非授權者無法下載；未批准前不加自動刪除原始檔規則 |
+| 9. Artifact Registry | 建區域 Docker repository，保留發布及回退 digest；不要先啟用會刪除回退映像的清理規則 | 建置帳號可寫，執行環境可讀 |
+| 10. 遷移用 VM | 同 VPC 的受控 Linux VM；Node 22、pnpm lock 指定版本、Python 3.12、uv、相容 pg_dump／pg_restore、完整發布來源及遷移檔 | 能私有連 SQL，且可執行第 4 節的檢查；無須開 SQL 公開 IP |
 
-1. 左側 ☰ →「**Compute Engine**」→「**快照**」→「**快照排程**」分頁 →「**建立快照排程**」
-2. 填寫：
+**沿用既有公開 IP 的 Cloud SQL 時**（不建立私人服務連線、連線字串不變）：順序 3 與「私有 IP」不適用。Cloud Run 以 Direct VPC egress `all-traffic` 經 Cloud NAT 的**保留靜態 IP** 連出，再把該 IP 加進 Cloud SQL 的授權網路；執行個體維持只接受加密連線。`gcloud sql instances patch --authorized-networks` 以傳入的清單設定授權網路，更新時要連同既有項目一起列出，漏列的既有來源會失去連線。這條路徑的資料庫流量經公開端點，保護來自 TLS、帳密與來源 IP 限制，弱於私有 IP；是否採用由負責人決定並記錄。成功判斷：從實際 Cloud Run 執行環境連線成功、Cloud SQL 看到的來源就是該靜態 IP、未列入的來源被拒絕。
 
-| 欄位 | 填入值 |
-|------|--------|
-| 名稱 | `qdrant-daily-backup` |
-| 區域 | `asia-east1` |
-| 排程頻率 | **每天**，時間 `03:00`（台北時間） |
-| 自動刪除快照時間 | `14` 天後 |
-| 來源磁碟刪除政策 | **保留快照** |
+**Qdrant 防火牆不能省略**：同 VPC 不會自動放行 VM 的輸入連線。Console → VPC 網路 → 防火牆 → 建立規則，選該環境 VPC、輸入方向、允許；目標限定 `qdrant` network tag，並在 Qdrant VM 的網路標記加上同一個 tag。來源填 **Cloud Run 子網路的實際完整 CIDR**（例如該環境確認為 `10.10.1.0/26` 時才填此值），通訊協定僅 `tcp:6333`。受控遷移／備份 VM 如需連線，另建立限定其來源與相同目標的規則；SSH 管理也依核准來源另設，不對 `0.0.0.0/0` 開放資料或管理埠。
 
-3. 建立後，回到「**磁碟**」→ 點 `oda-qdrant-data` →「**編輯**」→「**快照排程**」選 `qdrant-daily-backup` → 儲存
+成功判斷：從實際 RAG 執行環境可到 Qdrant 私有 `6333`，未授權網段被拒絕；若有上層組織 deny，須由網路管理者核准調整，不能放大來源繞過。參考 [VPC 防火牆規則](https://docs.cloud.google.com/firewall/docs/firewalls) 與 [Direct VPC 來源網段](https://docs.cloud.google.com/run/docs/configuring/vpc-direct-vpc)。
 
-### 4-6 驗證
+Qdrant VM 須先安裝並固定 Docker Engine 版本；Ubuntu 可依 [Docker 官方安裝方式](https://docs.docker.com/engine/install/ubuntu/) 操作。容器啟動前，確認資料磁碟已掛在選定主機目錄，再將該目錄 bind mount 到 `/qdrant/storage`。不要用 `docker-compose.prod.yml` 中的 `qdrant:latest` 當固定發布版本，也不要套用舊手冊會自行格式化磁碟的啟動腳本。
 
-| 檢查項 | 預期結果 |
-|--------|---------|
-| 虛擬機狀態 | 執行中，**無外部 IP** |
-| SSH 內執行 `docker ps` | 看到 qdrant 容器 |
-| 資料磁碟 | 已附加、已掛載於 `/mnt/qdrant` |
-| 快照排程 | 已套用至 `oda-qdrant-data` |
+Cloud Shell 不在你的 VPC，不能直接連只有私有 IP 的 Cloud SQL；開 Cloud Shell 再 SSH 到受控 VM 才是在正確網路中執行。Cloud SQL Auth Proxy 也不能憑空提供缺少的私有網路路徑。參考 [私有 IP 連線限制](https://docs.cloud.google.com/sql/docs/postgres/configure-private-ip) 與 [Compute Engine 連線方式](https://docs.cloud.google.com/sql/docs/postgres/connect-compute-engine)。
 
----
+### 3.2 Cloud Run 之間的私有呼叫
 
-## 第 5 章：建立儲存桶與機密
+保留既有應用程式的 `X-Internal-Token` 驗證。RAG 與 SearXNG 設 **internal ingress**，API 則接收三前端的 HTTPS 請求。現有 API 的 HTTP、WS 與 health 呼叫**沒有**取得 Google OIDC ID token，SearXNG 也沒有此呼叫機制；不能直接把下游改成「要求 Google IAM 驗證」就期待它會通。
 
-### 5-1 建立 Cloud Storage 儲存桶
+可先在預備環境驗證既有架構：下游 internal ingress＋平台允許未驗證叫用，RAG 另外檢查內部密鑰；所有內部服務限在正確網路路徑。若組織禁止此配置，停止並另做 OIDC／代理設計，不開放 RAG 公開 ingress 當作修復。
 
-用來存放上傳的檔案與清洗產出。
+本手冊採用官方支援的一條明確路徑作預備環境範本：呼叫端 **Direct VPC egress `all-traffic`＋子網路 Private Google Access**；外部模型與網頁搜尋另由 Cloud NAT 出口。不要沿用舊建置設定的 `private-ranges-only`，卻假設一般 `run.app` 網址自然會被辨識為內部流量。其他 PSC／私有 DNS 方案需另驗。
 
-1. 左側 ☰ →「**Cloud Storage**」→「**值區**（Buckets）」→「**建立**」
-2. 填寫：
+Console 操作：VPC 建 Cloud Router → Cloud NAT，選相同區域、VPC 與需要出口的子網路；Run 部署頁 → Networking 選 Direct VPC、該子網路、全部流量。從 API 容器驗證 RAG HTTP／WebSocket 與 SearXNG；再驗證外部模型與受控搜尋能出去，外網直接呼叫 RAG／SearXNG 被拒絕。參考 [私有服務呼叫路徑](https://docs.cloud.google.com/run/docs/securing/private-networking)、[NAT 與 Run](https://docs.cloud.google.com/nat/docs/nat-product-interactions) 及 [Google IAM 呼叫所需的 token](https://docs.cloud.google.com/run/docs/authenticating/service-to-service)。
 
-| 欄位 | 填入值 |
-|------|--------|
-| 名稱 | `cyberkonsult-storage`（需全球唯一，可加後綴） |
-| 位置類型 | **地區**（Region） |
-| 位置 | `asia-east1` |
-| 儲存空間級別 | **Standard** |
-| 公開存取權 | 勾「**禁止公開存取**」 |
-| 存取權控管 | **統一** |
-| 保護工具 | 「**軟刪除政策**」保留 7 天 |
+### 3.3 服務帳戶與機密
 
-3. 點「**建立**」
-4. 進入儲存桶，建立 3 個資料夾：`uploads`、`output`、`gdrive_temp`
+Console → IAM 與管理 → 服務帳戶，分開建立 API、RAG、SearXNG、建置及遷移身份。Secret Manager 的存取權按**單一機密**授予，Storage 讀寫按桶授予；不要給執行帳號 Owner。
 
-### 5-2 建立機密
+負責人決定沿用專案既有的 Compute Engine 預設服務帳戶時，發布工具只接受**同一專案**的預設帳戶，套用前以服務所屬的專案編號核對。後果是各服務共用同一身份，任一服務取得的機密與值區權限其他服務也有；授權範圍要依此檢視並記錄。
 
-1. 左側 ☰ →「**Secret Manager**」→「**建立密鑰**」
-2. 依下表逐一建立（每建立一個要重複這個步驟）：
+| 注入位置 | 必要機密／設定 | 核對方式 |
+| --- | --- | --- |
+| API | `DATABASE_URL`、`JWT_SECRET`、`INTERNAL_API_KEY`、選定供應商的 `OPENAI_API_KEY` 或 `GEMINI_API_KEY` | 資料庫 URL 使用 `postgresql://`；內部 key 與 RAG 來源為同一份機密 |
+| RAG | `RAG_DATABASE_URL`、`RAG_INTERNAL_API_KEY`、`RAG_QDRANT_API_KEY`、`RAG_OPENAI_API_KEY` 或 `RAG_GOOGLE_API_KEY` | Python URL 使用 `postgresql+asyncpg://`；Embedding 與 RAG reranker／LLM 實際需要的供應商 key 都要提供 |
+| SearXNG | `SEARXNG_SECRET` | 獨立隨機值，不能沿用映像的示範預設 |
+| 遷移 VM | 同一 DB 的遷移專用連線；必要備份位置 | 此身份可遷移，不給三前端；不要把遷移密碼放進映像 |
+| GDrive | 本次不啟用同步、不新增服務帳戶 JSON | 搬移既有加密設定時仍須安全保留原 encryption key，但不得因此啟用同步 |
 
-| 密鑰名稱 | 內容 | 說明 |
-|---------|------|------|
-| `database-url` | `postgresql://oda_app:<密碼>@<CloudSQL私有IP>:5432/oda_cyber?schema=public` | NestJS 用 |
-| `rag-database-url` | `postgresql+asyncpg://oda_app:<密碼>@<CloudSQL私有IP>:5432/oda_cyber` | RAG 服務用 |
-| `jwt-secret` | 64 字元以上隨機字串 | 登入權杖簽章 |
-| `internal-api-key` | 32 字元以上隨機字串 | NestJS ↔ RAG 內部認證 |
-| `rag-internal-api-key` | 同上（**與上面填一樣的值**） | 同上 |
-| `google-api-key` | 您的 Gemini API 金鑰 | LLM 與向量化 |
-| `openai-api-key` | 您的 OpenAI API 金鑰（若使用） | 備援 LLM |
-| `gdrive-encryption-key` | 現有 `.env` 中的 Fernet 金鑰 | Google 雲端硬碟憑證加密 |
+實際 Secret ID 不一定等於環境變數名稱，例如現有 API 建置檔寫 `PROD_DATABASE_URL`。先盤點再填對應，不另外建立同用途的矛盾版本。發布綁定**數字版本**，不使用 `latest`；兩端共享內部 key 需共同規劃輪換。
 
-> 💡 **產生隨機字串**：可用 Console 右上角的 Cloud Shell 執行 `openssl rand -base64 48`，或用任何密碼產生器。
+建置帳號需要 repository 寫入與 Logging 寫入；部署者需要 Run 部署權及指定服務帳戶的 actAs 權限；若另授予公開叫用 IAM，也需相應 IAM 修改權。跨專案映像另核對 repository reader 與 Cloud Run service agent。不要給僅建置的流程正式部署權。
 
-建立時的欄位：
+## 4. 固定版本、備份與搬移
 
-| 欄位 | 設定 |
-|------|------|
-| 名稱 | 照上表 |
-| 密鑰值 | 貼上內容 |
-| 複製政策 | **自動** |
+完整命令、前提及復原方式在 [本機資料搬移至 GCP](./gcp-data-migration.md)。使用 `move_data` 工具，預設唯讀；不得用只備份 PostgreSQL 的方式宣稱完整搬移。
 
-### 5-3 建立服務帳戶
+1. 固定已審查來源 commit、docs commit、lockfile、模型及 Qdrant 版本；發布使用乾淨 checkout，不能把其他尚未提交變更混入。
+2. 在隔離合成資料完成 DB＋檔案＋向量＋SQLite→PostgreSQL 的還原演練。停寫後用同一 PostgreSQL snapshot 產生 dump／盤點，跨儲存仍依賴停寫。
+3. 使用新空目標 DB，不覆寫既有雲端資料。只在還原目標升級 Alembic `016`，來源保持原樣（來源低於 `014` 時依資料搬移手冊第 2.1 節改由中繼副本匯出）；Prisma 歷史不重建、不重跑 seed。
+4. 逐表核對、不可變檔案與 generation、Qdrant IDs／payload／向量、BM25／cache 全數一致後，才可啟用受控服務；依資料搬移手冊在目標重設五個已知預設密碼帳號並要求首次變更，再開放入口。`014` 以後僅往前修復，不 downgrade。
+5. 保留使用者與歷史；正式 JWT 用新密鑰並驗證舊 token 失效，或由負責人核准沿用來源密鑰（後果見資料搬移手冊第 1 節）。公開 demo 密碼或無啟用管理員時禁止發布，不自動升權或重設來源帳號。
 
-為 Cloud Run 服務建立專屬身分（最小權限原則）。
-
-1. 左側 ☰ →「**IAM 與管理**」→「**服務帳戶**」→「**建立服務帳戶**」
-2. 建立 2 個：
-
-| 服務帳戶名稱 | ID | 用途 |
-|-------------|-----|------|
-| `ODA API Service` | `oda-api-sa` | NestJS |
-| `ODA RAG Service` | `oda-rag-sa` | FastAPI |
-
-3. 建立時在「**授予這個服務帳戶專案存取權**」步驟加入角色：
-
-| 服務帳戶 | 需要的角色 |
-|---------|-----------|
-| `oda-api-sa` | Secret Manager 密鑰存取者、Cloud SQL 用戶端、Cloud Run 叫用者 |
-| `oda-rag-sa` | Secret Manager 密鑰存取者、Cloud SQL 用戶端、**Storage 物件使用者** |
-
-> `oda-rag-sa` 需要 Storage 權限，因為它要讀寫掛載的儲存桶。
-
-### 5-4 驗證
-
-| 檢查項 | 預期結果 |
-|--------|---------|
-| 儲存桶 | 已建立，含 3 個資料夾，禁止公開存取 |
-| Secret Manager | 8 個密鑰（若不用 OpenAI 則 7 個） |
-| 服務帳戶 | 2 個，角色已授予 |
-
----
-
-## 第 6 章：程式碼調整（開發方負責）
-
-> ✅ **本章已於 2026-08-03 完成**，以下保留說明供理解架構之用。您不需在 Console 操作。
-> 驗證結果：Python 測試 972 項全數通過；兩種後端在真實 PostgreSQL 上行為一致（7 項一致性測試通過）。
-
-### 6-1 為什麼需要改
-
-| 元件 | 目前做法 | 在 Cloud Run 上的問題 |
-|------|---------|---------------------|
-| BM25 關鍵字索引 | 本地 SQLite 檔案 | 多個執行個體同時寫入會**損毀索引** |
-| Embedding 快取 | 本地 SQLite 檔案 | 同上；且 Cloud Run 檔案系統佔用記憶體 |
-
-Google 官方文件明載：Cloud Storage 掛載**不提供檔案鎖定機制**，而 SQLite 依賴檔案鎖定來保護交易完整性。
-
-### 6-2 改法：雙後端設計
-
-```
-        BM25Store（共用介面）
-        ├── SQLite 實作     ← 本機開發與測試（維持現狀）
-        └── PostgreSQL 實作 ← Cloud Run 使用（新增）
-
-     以環境變數切換：RAG_BM25_BACKEND=sqlite | postgres
-```
-
-| 環境 | 使用的後端 | 影響 |
-|------|-----------|------|
-| 本機開發 | SQLite（預設） | **與現在完全相同**，離線可開發 |
-| 既有測試 | SQLite | **810 個測試一行都不用改** |
-| Cloud Run | PostgreSQL | 多執行個體安全 |
-
-### 6-3 實際異動（已完成）
-
-| 檔案 | 異動 |
-|------|------|
-| `indexing/bm25_base.py` | **新增** 共用介面（Protocol） |
-| `indexing/bm25_store_pg.py` | **新增** PostgreSQL 實作（psycopg2 連線池） |
-| `indexing/bm25_factory.py` | **新增** 後端選擇工廠 |
-| `cache/embedding_cache_pg.py` | **新增** PostgreSQL 快取 |
-| `cache/factory.py` | **新增** 後端選擇工廠 |
-| `alembic/versions/013_add_bm25_index_tables.py` | **新增** 建表 migration |
-| `tests/test_bm25_contract.py` | **新增** 雙後端一致性測試 |
-| `tests/test_backend_factory.py` | **新增** 工廠與預設值測試 |
-| `config.py` | 新增 `bm25_backend`、`cache_backend`（預設 `sqlite`） |
-| `api/main.py`、`cli/{ingest,query,gdrive}.py` | 改用工廠建立 |
-| `indexing/bm25_store.py`、`cache/embedding_cache.py` | **一行未改**（Protocol 為結構型別） |
-
-> 部署前必須先執行 `alembic upgrade head` 建立 4 張新表，否則服務啟動時會明確報錯提示。
-
-### 6-4 檔案儲存不需改程式碼
-
-上傳與清洗產出的檔案路徑本來就由環境變數控制，部署時改指向掛載點即可：
-
-| 環境變數 | 本機值 | Cloud Run 值 |
-|---------|--------|-------------|
-| `RAG_UPLOAD_DIR` | `data/uploads` | `/mnt/storage/uploads` |
-| `RAG_OUTPUT_DIR` | `data/output` | `/mnt/storage/output` |
-| `RAG_GDRIVE_TEMP_DIR` | `data/gdrive_temp` | `/mnt/storage/gdrive_temp` |
-
-### 6-5 完成判準
-
-- [ ] 本機執行 `./scripts/dev-start.sh` 行為與改動前完全相同
-- [ ] Python 測試全數通過（原有 810 項 + 新增一致性測試）
-- [ ] 設定 `RAG_BM25_BACKEND=postgres` 後可連 PostgreSQL 正常檢索
-
----
-
-## 第 7 章：建置容器映像
-
-### 7-1 建立映像檔倉庫
-
-1. 左側 ☰ →「**Artifact Registry**」→「**建立存放區**」
-2. 填寫：
-
-| 欄位 | 填入值 |
-|------|--------|
-| 名稱 | `cyber-konsult` |
-| 格式 | **Docker** |
-| 模式 | **標準** |
-| 位置類型 | **地區** |
-| 地區 | `asia-east1` |
-
-3. 點「**建立**」
-
-### 7-2 首次建置映像（手動）
-
-> **為什麼首次要手動**：第 8 章需要先有映像才能建立 Cloud Run 服務。自動化建置放在第 7-4 章，**必須等第 8 章的服務建好之後**才設定——順序顛倒會出問題，原因見 7-4 開頭說明。
-
-Console 沒有「上傳本機程式碼」的按鈕，最簡單的方式是用畫面右上角的 **Cloud Shell**（瀏覽器內建終端機，不需在本機安裝任何東西）。
-
-1. 點 Console 右上角的「**啟用 Cloud Shell**」圖示（`>_` 符號）
-2. 等待終端機開啟後，將專案程式碼複製進來：
+全新空環境才可使用正式管理員工具。安全設定 `DATABASE_URL`、`BOOTSTRAP_EXPECT_HOST`、`BOOTSTRAP_EXPECT_DATABASE`、`BOOTSTRAP_ADMIN_EMAIL` 與 `BOOTSTRAP_PASSWORD_FILE`（檔案 `0600`）；在 API 最終映像或 `apps/api/` 已建置目錄執行：
 
 ```bash
-git clone https://github.com/puppychen/oda-CyberKonsult.git
-cd oda-CyberKonsult
+node dist/operations/bootstrap-admin.js
+# 確認目標及計畫後才執行建立：
+node dist/operations/bootstrap-admin.js --apply
+node dist/operations/check-credentials.js
 ```
 
-3. 執行下列 3 行：
+工具不輸出密碼；已有任何使用者即拒絕 bootstrap。搬移既有帳號不可使用 `pnpm seed`。
+
+## 5. 建置與驗證映像
+
+三份 `cloudbuild.*.yaml` 現在只建置與推送唯一版本，不部署、不切正式流量，保留 `_IMAGE_PROJECT`、`_IMAGE_NAME` 與部署目標提示的分離。觸發器使用不可重打的版本 tag 或固定 commit；不刪遠端 tag、不推 `latest` 作為發布依據。
+
+建置前用 Google Cloud CLI 的 `gcloud meta list-files-for-upload` 檢查 `.gcloudignore`，只上傳必要來源；不得出現 `.env`、data、備份、憑證、node_modules 或私有操作紀錄。`.dockerignore` 只控制 Docker context，不能取代此步。
 
 ```bash
-gcloud builds submit --tag asia-east1-docker.pkg.dev/cyberkonsult/cyber-konsult/oda-api:v1 --file apps/api/Dockerfile .
-
-gcloud builds submit --tag asia-east1-docker.pkg.dev/cyberkonsult/cyber-konsult/oda-rag:v1 --file python/rag-service/Dockerfile .
-
-gcloud builds submit --tag asia-east1-docker.pkg.dev/cyberkonsult/cyber-konsult/oda-searxng:v1 docker/searxng/
+# 已固定的乾淨 checkout，RELEASE_SHA 為完整 commit SHA。
+gcloud builds submit . --project="$PROJECT_ID" --region="$REGION" \
+  --config=cloudbuild.rag.yaml \
+  --substitutions="COMMIT_SHA=$RELEASE_SHA,_IMAGE_PROJECT=$PROJECT_ID"
 ```
 
-> 💡 前兩行結尾的 `.` 是關鍵——它把**整個專案根目錄**當作建置來源。這兩個 Dockerfile 需要根目錄的 `pnpm-lock.yaml`、`packages/`、`contracts/` 等檔案，若只指定 Dockerfile 所在目錄會建置失敗。第 3 行的 SearXNG 則相反，只需要它自己的目錄。
+API／SearXNG 分別選 `cloudbuild.api.yaml`／`cloudbuild.searxng.yaml`。建置帳號只有 repository／logging 權限；發布使用另一個身份。記錄 Build ID、commit 與實際 Artifact Registry **digest**，不以 tag 當不可變版本。
 
-### 7-3 驗證
-
-左側 ☰ →「Artifact Registry」→ 點 `cyber-konsult`，應看到 3 個映像檔各有 `v1` 標籤。
-
-### 7-4 設定自動化建置與部署
-
-> ⚠️ **請先完成第 8 章，再回來執行本節。**
->
-> 自動化流程的最後一步是「更新 Cloud Run 服務的映像」，它只會換映像、**不會建立服務設定**。若服務還不存在就啟用自動化，系統會建出一個沒有環境變數、沒有密鑰、沒有虛擬私有雲連線的空服務，等於白做一次還要砍掉重來。
-
-設定完成後，日常發版只需要打一個 git tag，系統就會自動建置並更新對應服務。
-
-#### 步驟一：授權 GitHub
-
-1. 左側 ☰ →「**Cloud Build**」→「**觸發條件**」
-2. 點「**連結存放區**」→ 來源選「**GitHub**」
-3. 依畫面完成 GitHub 授權（會安裝 Google Cloud Build 應用程式），選擇 `oda-CyberKonsult` 存放區
-
-#### 步驟二：授予部署權限
-
-自動部署需要讓 Cloud Build 有權更新 Cloud Run 服務。
-
-1. 左側 ☰ →「**IAM 與管理**」→「**IAM**」
-2. 找到 Cloud Build 使用的服務帳戶（名稱含 `cloudbuild` 或專案編號的預設帳戶）
-3. 點編輯（鉛筆圖示），新增以下兩個角色：
-
-| 角色 | 用途 |
-|------|------|
-| **Cloud Run Admin** | 更新 Cloud Run 服務的映像 |
-| **服務帳戶使用者**（Service Account User） | 以服務本身的身分執行部署 |
-
-#### 步驟三：建立三個觸發器
-
-「**觸發條件**」→「**建立觸發條件**」，依下表建立 3 個。三者的「事件」皆選「**推送新標記**」，「設定」皆選「**Cloud Build 設定檔**」：
-
-| 觸發器名稱 | 標記（正規表示式） | 設定檔位置 | 對應服務 |
-|-----------|------------------|-----------|---------|
-| `deploy-api` | `^api-v[0-9]+\.[0-9]+\.[0-9]+$` | `/cloudbuild.api.yaml` | `oda-api` |
-| `deploy-rag` | `^rag-v[0-9]+\.[0-9]+\.[0-9]+$` | `/cloudbuild.rag.yaml` | `oda-rag` |
-| `deploy-searxng` | `^searxng-v[0-9]+\.[0-9]+\.[0-9]+$` | `/cloudbuild.searxng.yaml` | `oda-searxng` |
-
-### 7-5 日常發版
-
-三個服務**各自獨立發版**，改了哪個就發哪個。有兩種發版方式，依需不需要版本號選用。
-
-#### 方式一：日常建置（免版本號）
-
-固定使用服務名稱作為標籤，每次重新指向最新的 commit。**映像會以 commit 代碼標記**，例如 `oda-api:a1b2c3d`，可追溯到確切的原始碼版本，不需要自己維護版本號。
+在最終 Linux 映像執行無外部呼叫的完整模型／非 root／可寫目錄檢查：
 
 ```bash
-# 以更新後端 API 為例（RAG 換成 oda-rag、SearXNG 換成 oda-searxng）
-git push origin :refs/tags/oda-api   # 1. 先刪除遠端的舊標籤
-git tag -d oda-api                   # 2. 刪除本機的舊標籤
-git tag oda-api                      # 3. 在目前的 commit 重新打標籤
-git push origin oda-api              # 4. 推送，隨即觸發建置
+docker run --platform linux/amd64 --memory=16g --cpus=4 \
+  --entrypoint uv "$RAG_IMAGE" run --no-project --no-sync \
+  --python /opt/venv/bin/python -m rag_service.operations.check_runtime
 ```
 
-> ⚠️ **順序不可顛倒**。遠端的舊標籤還在時，推送同名標籤會被拒絕（Git 不允許標籤指向不同 commit）。第 1 步的 `:refs/tags/` 寫法就是「刪除遠端標籤」的意思。
+再接隔離 PostgreSQL、Qdrant、物件儲存，完成第 8 節。安裝成功或 `/health/ready` 不等於已走完真實清洗／模型供應商／下載流程。
 
-> 💡 刪除標籤**不會**觸發建置，只有第 4 步的推送會。
+## 6. Cloud Run 設定與分段發布
 
-#### 方式二：正式發布（帶版本號）
+### 6.1 資源及持久儲存
 
-需要對外標示版本時使用。**映像會以版本號標記**，例如 `oda-api:1.0.1`。
+| 服務 | 保守初始設定 | 注意事項 |
+| --- | --- | --- |
+| API | port 3051、1 CPU／1 GiB、min 1、初驗 max 1 | HTTP/1、HTTPS／WSS、驗證 JWT／SSE／WS 後再提高副本數 |
+| RAG | port 3502、4 CPU／16 GiB、min 1、max 1、concurrency 2、timeout 300 秒 | 單一 Gunicorn／清洗 worker、`--no-cpu-throttling`；完整模型記憶體需實測 |
+| SearXNG | port 8080、1 CPU／512 MiB、min 1、max 2 | internal ingress、獨立 secret 與受控出口 |
+
+這是待真 GCP 量測的起點，尚非容量／費用承諾。背景工作在 HTTP 回應後繼續，RAG 不可改 min 0 或只於請求時分配 CPU；min 1 也不保證永不重啟，仍須驗證 lease 接手。參考 [CPU](https://docs.cloud.google.com/run/docs/configuring/services/cpu) 與 [計費](https://docs.cloud.google.com/run/docs/configuring/billing-settings)。
+
+完整模型由一個可重用的子程序執行，初次清洗、背景全文編輯及預覽共用；取消／續期失敗會終止子程序，下次工作重新載入模型。取消畫面成功後，容量可能短暫保留到舊程序確認停止，或最長到原 30 秒 lease 到期；這段時間新工作會等待，不代表取消失敗。續期單次最多 3 秒。不得只取消等待而保留舊模型運算，亦不可將 worker／Gunicorn 數量調高後沿用本次容量證據。
+
+業務檔案使用 GCS SDK，不掛 FUSE。暫存只放 `/tmp/oda/*`；BM25 與 cache 都是 PostgreSQL。桶維持 private、uniform access、public access prevention；按桶授予 RAG `roles/storage.objectCreator`＋`roles/storage.objectViewer`，不需要廣泛刪除權。source／output 不加未核准的自動刪除規則。
+
+Console → Storage → 桶 → 設定 CORS，或依 [官方 CORS 設定](https://docs.cloud.google.com/storage/docs/using-cors) 使用 JSON 檔。origin 明確填實際 Admin、Cleaner HTTPS 網域及需驗證的 preview origin；`RAG_UPLOAD_ALLOWED_ORIGINS` 填同一組允許來源，不使用 `*`：
+
+```json
+[{"origin":["https://實際Admin網域","https://實際Cleaner網域"],"method":["PUT","POST","GET","HEAD"],"responseHeader":["Content-Type","Range","ETag"],"maxAgeSeconds":3600}]
+```
+
+Resumable session URI 是機密，只放瀏覽器記憶體，不記日誌。登出後可能仍能傳到該私有暫存物件，**不能**繞過重新驗證的完成確認來建立業務檔；應用程式批次期限預設一小時。未完成孤兒保留在隔離 namespace，清理需另外依保存政策核准。參考 [resumable uploads](https://docs.cloud.google.com/storage/docs/resumable-uploads)。
+
+### 6.2 明確填寫發布 manifest
+
+`docker/release-manifest.example.json` 是結構範例，放到 repo 外私密發布目錄，依實際服務填妥；placeholder 不能直接執行。包含 project、region、service、服務 UID、預期目前 ready revision、新 revision suffix、image digest、service account、network／subnet、完整一般 env 及 secret **ID:數字版本**。API／RAG 的 `dataTarget.database` 填已驗證的 `projects/專案/instances/SQL執行個體/databases/資料庫`，`migrationManifestSha256` 填本次已比對的搬移包 checksum。不可存密鑰值。
+
+| 位置 | 必要一般設定 |
+| --- | --- |
+| RAG | `RAG_DEBUG=false`、`RAG_STORAGE_BACKEND=gcs`、`RAG_GCS_BUCKET`／`RAG_GCS_PREFIX`、`RAG_UPLOAD_ALLOWED_ORIGINS`、`RAG_BM25_BACKEND=postgres`、`RAG_CACHE_BACKEND=postgres`、`RAG_REQUIRE_FULL_MODELS=true`、`RAG_MAX_WORKERS=1`、`RAG_GDRIVE_ENABLED=false`、私有 Qdrant host／port／collection、原本 Embedding 模型／維度及 LLM 設定 |
+| API | `NODE_ENV=production`、`FASTAPI_BASE_URL=https://實際RAG主機`、`FASTAPI_WS_URL=wss://實際RAG主機`、`SEARXNG_URL`、三前端 `CORS_ORIGINS`、Admin／Cleaner `WS_CORS_ORIGINS`、原本 LLM 設定 |
+| Secrets | API `DATABASE_URL`／`JWT_SECRET`／`INTERNAL_API_KEY`／模型 key；RAG `RAG_DATABASE_URL`／`RAG_INTERNAL_API_KEY`／Qdrant key／模型 key；SearXNG `SEARXNG_SECRET` |
+
+`INTERNAL_API_KEY` 與 `RAG_INTERNAL_API_KEY` 指向相同內部密鑰。RAG 不接受本機 SQLite／local storage 當 Cloud Run 正式配置。`RAG_CANDIDATE_MODE`／`RAG_WORKER_ENABLED` 由發布階段自動設定，不能以流量 0% 推論無背景作業。
+
+發布證據檔 `docker/release-evidence.example.json` 的各欄位預設不符合；必須以實際資料、檢查與授權更新，不能直接全改 true。工具核對 schema 016、品質／獨立審查、搬移、管理員／公開密碼、新 JWT 或經核准沿用、auth protocol 2，以及 24 小時內的證據。每階段先執行 `--plan`，將輸出的 `releaseProfileHash` 記入該階段證據；此雜湊綁定階段、revision、服務 UID、映像、全部設定／secret 版本、執行身分、網路與搬移目標。改設定或轉到下一階段都要重新核對，不能沿用舊雜湊或只更換 image。
+
+工具保留既有設定，但若現有服務有 manifest 未宣告的環境變數，會在部署前拒絕。先盤點並補齊完整設定，不能為求通過逕自清除既有設定。
+
+### 6.3 candidate → activate → promote
+
+先在獨立資料資源完成完整功能預備驗證。正式服務若尚不存在，按第 3 節先由維運建立安全基線；發布工具只接受已查核的服務 UID，不自動建立缺乏網路／IAM 基線的新服務。
 
 ```bash
-git tag api-v1.0.1
-git push origin api-v1.0.1
+# 預設僅印出計畫，不執行 gcloud。
+node scripts/gcp-release.mjs "$RELEASE_MANIFEST" candidate
+# 具體操作獲授權、資料與品質前提完成後：
+node scripts/gcp-release.mjs "$RELEASE_MANIFEST" candidate --apply
 ```
 
-> 💡 前綴 `api-v` 會被自動去掉，所以 `api-v1.0.1` 產生的映像是 `oda-api:1.0.1`。前綴的作用是決定「這個標籤要觸發哪一個服務」。
+candidate 保留原流量，API／RAG 只開 probes；RAG 不派工、不啟 GDrive、不建立 collection、不接受 HTTP／WS 業務請求。Startup probe 用 ready，liveness 只用 live，避免依賴短暫故障造成無限重啟。
 
----
-
-兩種方式推送後，系統都會自動完成三件事：**建置映像 → 存入 Artifact Registry → 更新對應的 Cloud Run 服務**。到「Cloud Build」→「記錄」可看進度，約需 8～15 分鐘。
-
-每個映像除了上述主要標籤外，還會額外標記 `latest` 與 commit 代碼，方便回溯。
-
-> ⚠️ **標籤必須符合觸發器的規則**，否則不會有任何動作，也不會有錯誤通知。允許的寫法只有 `oda-api` 與 `api-v1.0.1` 這兩種格式；打成 `api-v1.0`（少一段數字）或 `apiv1.0.1`（少了連字號）都不會觸發。推送後請到「Cloud Build」→「記錄」確認有新的建置出現。
-
-> ⚠️ **標籤指向哪個 commit，就用那個版本的設定檔建置**。若剛修改過 `cloudbuild.*.yaml`，必須先把修改推送到主分支，再打標籤——否則系統讀到的仍是舊設定。
-
-> 📌 **想要只建映像、不自動上線**：把設定檔中最後一個名為 `deploy` 的步驟整段刪除或註解掉即可。之後改為到 Cloud Run 手動選擇映像版本部署。
-
----
-
-## 第 8 章：部署 Cloud Run 服務
-
-> **部署順序很重要**：先 RAG 服務 → 再 NestJS API（因為 API 需要填入 RAG 的網址）。
-
-> 📌 **本章只需要做一次**。這裡建立的環境變數、密鑰、虛擬私有雲連線、磁碟區掛接等設定會長期保留；日後改程式碼只是換一個新映像，這些設定不會被動到。設定完成後請回到第 7-4 章啟用自動化，之後就不必再進 Cloud Run 手動操作。
-
-### 8-1 部署 RAG 服務
-
-1. 左側 ☰ →「**Cloud Run**」→「**部署容器**」→「**服務**」
-2. **容器映像檔網址**：點「選取」→ 從 Artifact Registry 選 `oda-rag:v1`
-3. 基本設定：
-
-| 欄位 | 填入值 |
-|------|--------|
-| 服務名稱 | `oda-rag` |
-| 區域 | `asia-east1` |
-| 驗證 | **允許未經驗證的叫用**（靠內部網路限制保護） |
-| 輸入 | **內部**（Internal） |
-
-4. 展開「**容器、磁碟區、網路、安全性**」
-
-**「容器」分頁：**
-
-| 欄位 | 填入值 |
-|------|--------|
-| 容器通訊埠 | `3502` |
-| 記憶體 | `2 GiB` |
-| CPU | `1` |
-| **CPU 分配** | **一律分配 CPU**（重要！背景清洗任務需要） |
-| 執行要求逾時 | `900` 秒 |
-| 執行個體數量下限 | `1`（避免冷啟動中斷背景任務） |
-| 執行個體數量上限 | `1`（POC 階段；WebSocket 廣播需單一執行個體） |
-
-**「變數和密鑰」分頁** — 環境變數：
-
-| 名稱 | 值 |
-|------|-----|
-| `RAG_QDRANT_HOST` | 第 4-3 章記下的虛擬機內部 IP |
-| `RAG_QDRANT_PORT` | `6333` |
-| `RAG_QDRANT_COLLECTION` | `oda_documents` |
-| `RAG_BM25_BACKEND` | `postgres` |
-| `RAG_UPLOAD_DIR` | `/mnt/storage/uploads` |
-| `RAG_OUTPUT_DIR` | `/mnt/storage/output` |
-| `RAG_GDRIVE_TEMP_DIR` | `/mnt/storage/gdrive_temp` |
-| `RAG_DEBUG` | `false` |
-| `RAG_API_PORT` | `3502` |
-| `RAG_EMBEDDING_PROVIDER` | `gemini` |
-| `RAG_EMBEDDING_DIMENSION` | `1536` |
-| `SEARXNG_URL` | 暫留空，第 8-3 章回來補 |
-
-**同一分頁** — 參照密鑰（點「參照密鑰」按鈕）：
-
-| 環境變數名稱 | 選擇的密鑰 | 版本 |
-|------------|-----------|------|
-| `RAG_DATABASE_URL` | `rag-database-url` | 最新 |
-| `RAG_GOOGLE_API_KEY` | `google-api-key` | 最新 |
-| `RAG_INTERNAL_API_KEY` | `rag-internal-api-key` | 最新 |
-| `RAG_GDRIVE_ENCRYPTION_KEY` | `gdrive-encryption-key` | 最新 |
-
-**「磁碟區」分頁：**
-
-1. 點「**掛接磁碟區**」（Mount volume）
-2. 磁碟區類型選「**Cloud Storage 值區**」
-
-| 欄位 | 填入值 |
-|------|--------|
-| 磁碟區名稱 | `storage` |
-| 值區 | `cyberkonsult-storage` |
-| 唯讀 | **不勾**（需要寫入） |
-
-3. 切到「**容器**」分頁 →「**磁碟區掛接**」→ 點「**掛接磁碟區**」
-
-| 欄位 | 填入值 |
-|------|--------|
-| 磁碟區名稱 | `storage` |
-| 掛接路徑 | `/mnt/storage` |
-
-**「網路」分頁：**
-
-1. 勾選「**連線至虛擬私有雲以進行輸出流量**」
-2. 選「**直接將流量傳送至虛擬私有雲**」（Send traffic directly to a VPC）
-
-| 欄位 | 填入值 |
-|------|--------|
-| 網路 | `oda-vpc` |
-| 子網路 | `oda-subnet-run` |
-| 流量轉送 | **僅將要求轉送至私人 IP** |
-
-**「安全性」分頁：**
-
-| 欄位 | 填入值 |
-|------|--------|
-| 服務帳戶 | `oda-rag-sa` |
-
-5. 點「**建立**」（約需 2～3 分鐘）
-6. 部署完成後**記下服務網址**（形如 `https://oda-rag-xxxxx.asia-east1.run.app`）
-
-### 8-2 部署 NestJS API
-
-同樣流程，差異如下：
-
-1. 容器映像檔選 `oda-api:v1`
-
-| 欄位 | 填入值 |
-|------|--------|
-| 服務名稱 | `oda-api` |
-| 驗證 | **允許未經驗證的叫用**（前端需存取，靠 JWT 保護） |
-| 輸入 | **全部**（All） |
-| 容器通訊埠 | `3051` |
-| 記憶體 | `512 MiB` |
-| CPU | `1` |
-| CPU 分配 | 僅在處理要求時分配 |
-| 執行個體數量下限 | `0`（可縮至零省錢） |
-| 執行個體數量上限 | `3` |
-
-**環境變數：**
-
-| 名稱 | 值 |
-|------|-----|
-| `NODE_ENV` | `production` |
-| `PORT` | `3051` |
-| `FASTAPI_BASE_URL` | 第 8-1 章記下的 RAG 服務網址 |
-| `CORS_ORIGINS` | 暫留空，第 9 章回來補 |
-| `PASSWORD_MAX_AGE_DAYS` | `90` |
-| `LLM_PROVIDER` | `gemini` |
-| `LLM_MODEL_GEMINI` | `gemini-2.0-flash` |
-
-**參照密鑰：**
-
-| 環境變數名稱 | 密鑰 |
-|------------|------|
-| `DATABASE_URL` | `database-url` |
-| `JWT_SECRET` | `jwt-secret` |
-| `INTERNAL_API_KEY` | `internal-api-key` |
-| `GOOGLE_API_KEY` | `google-api-key` |
-
-**網路分頁**：同 8-1（Direct VPC egress，選 `oda-vpc` / `oda-subnet-run`）
-**安全性分頁**：服務帳戶選 `oda-api-sa`
-
-點「建立」，完成後**記下服務網址**。
-
-### 8-3 部署 SearXNG
-
-| 欄位 | 填入值 |
-|------|--------|
-| 容器映像檔 | `oda-searxng:v1` |
-| 服務名稱 | `oda-searxng` |
-| 驗證 | 允許未經驗證的叫用 |
-| 輸入 | **內部** |
-| 容器通訊埠 | `8080` |
-| 記憶體 | `512 MiB` |
-| 執行個體數量下限 | `0` |
-| 執行個體數量上限 | `2` |
-
-部署完成後，**回頭補上前兩個服務的環境變數**：
-
-1. 進入 `oda-rag` →「編輯並部署新修訂版本」→ 把 `SEARXNG_URL` 填入 SearXNG 的服務網址 → 部署
-
-### 8-4 執行資料庫遷移
-
-資料表尚未建立，需執行一次遷移。用 Cloud Shell：
+候選 probe 成功後，更新 manifest 的實際目前 ready revision、使用**新的 revision suffix**，補備份、停寫及背景工作啟用核准證據，明確執行：
 
 ```bash
-# 在 Cloud Shell 中，於專案目錄執行
-cd apps/api
-export DATABASE_URL="<第 5-2 章的 database-url 內容>"
-pnpm install
-pnpm prisma migrate deploy
-pnpm seed          # 建立預設帳號與提示詞範本
+node scripts/gcp-release.mjs "$RELEASE_MANIFEST" activate
+node scripts/gcp-release.mjs "$RELEASE_MANIFEST" activate --apply
 ```
 
-> ⚠️ Cloud Shell 需能連到 Cloud SQL 私有 IP。若連不上，改用「Cloud SQL Studio」（Console 內建的查詢介面）手動執行，或暫時開啟公開 IP 並限制來源 IP，完成後關閉。
-
-### 8-5 驗證
-
-| 檢查項 | 做法 | 預期結果 |
-|--------|------|---------|
-| API 健康檢查 | 瀏覽器開 `<oda-api網址>/health` | 回傳正常狀態 |
-| RAG 服務 | Cloud Run 記錄檔無錯誤 | 啟動成功訊息 |
-| 資料庫連線 | Cloud SQL Studio 查 `users` 資料表 | 有 7 筆預設帳號 |
-| Qdrant 連線 | RAG 記錄檔 | 無連線逾時錯誤 |
-
-### 8-6 後續更新方式
-
-三個服務都建好並驗證通過後，**回到第 7-4 章設定自動化**。之後更新程式碼只需要打一個 git tag，不必再手動進 Cloud Run。
-
-兩種更新方式的差別：
-
-| 情境 | 做法 |
-|------|------|
-| **改了程式碼**（換新版本） | 打 tag（第 7-5 章），系統自動建置並更新映像 |
-| **改了設定**（環境變數、密鑰、記憶體、執行個體數量） | 進 Cloud Run →「編輯並部署新修訂版本」手動調整 |
-
-> 💡 自動部署只會更換映像，不會覆寫你在本章設定的環境變數與密鑰，兩者互不干擾。
-
-> ⚠️ **服務被誤刪時不能只靠 tag 救回**。自動部署預期服務已存在，若 Cloud Run 服務被刪除，重新打 tag 只會建出一個沒有任何設定的空服務——必須回到本章重新完整設定一次。
-
-**若新版本有問題需要退回**：進 Cloud Run → 該服務 →「修訂版本」分頁 → 選擇前一個正常的版本 →「管理流量」把 100% 流量切回去。這比重新建置快得多。
-
----
-
-## 第 9 章：部署前端
-
-三個前端（Admin、Chatbot、Cleaner）部署到 Firebase Hosting。
-
-### 9-1 確認 Firebase 專案
-
-本專案的 Firebase 已啟用，專案 ID 為 `cyberkonsult`，可直接跳至 9-2。
-
-**若需在新環境重建**：
-
-1. 開啟 [Firebase Console](https://console.firebase.google.com)
-2. 點「**新增專案**」
-3. ⚠️ **重要**：在「輸入專案名稱」時，**選擇既有的 GCP 專案**（下拉選單會列出）。務必選既有專案，不要新建——Firebase 與 GCP 必須是同一個專案，Hosting 才能與其他 GCP 資源共用權限與帳單
-4. 依畫面指示完成（Google Analytics 可略過）
-5. 左側「**建構**」→「**Hosting**」→ 點「**開始使用**」
-
-### 9-2 在 Cloud Shell 部署
-
-1. 回到 GCP Console，開啟 **Cloud Shell**
-2. 在專案目錄執行：
+activate 仍不切 HTTP 流量，但會啟用背景 worker，因此已是有副作用的操作；必須先停寫、排空舊 worker，不能把它當唯讀測試。就緒及檢查成功後再更新目前 revision 證據，獨立切流：
 
 ```bash
-npm install -g firebase-tools
-firebase login --no-localhost     # 依畫面指示完成授權
-firebase use cyberkonsult
+node scripts/gcp-release.mjs "$RELEASE_MANIFEST" promote
+node scripts/gcp-release.mjs "$RELEASE_MANIFEST" promote --apply
 ```
 
-3. **設定檔已在專案裡，不需手動建立**：
+promote 會讀取指定 revision，核對 image digest、Ready、全部 env／secret 版本、執行身分、網路、連線逾時、HTTP 埠及 RAG 資源配置，符合該階段核准設定才切流；相同映像不能替代設定比對。順序採下游 SearXNG → RAG → API；每個服務各有 manifest、證據與操作核准。CLI 格式見 [gcloud run deploy](https://docs.cloud.google.com/sdk/gcloud/reference/run/deploy)。
 
-| 檔案 | 作用 |
-|------|------|
-| `firebase.json` | 三個站台的 Hosting 設定（public 目錄、SPA 轉址、快取標頭） |
-| `.firebaserc` | 專案關聯與站台代號綁定 |
-| `.env.production`（專案根目錄） | **三個前端共用的正式環境變數** |
+### 6.4 大檔全文編輯操作與復原
 
-> 💡 **環境變數只有一個來源**。三個前端的 `vite.config.ts` 都設定 `envDir` 指向專案根目錄，因此建置時會讀取根目錄的 `.env.production`，各應用目錄下不放任何 `.env`。只有 `VITE_` 開頭的變數會被編譯進瀏覽器，其餘欄位不會外洩到前端。
+Cleaner → 任務 → 檔案 → 切至「編輯」。大檔會分頁顯示，可切換頁面修改或貼上文字；按「儲存編輯」會儲存**完整全文**。上傳原檔仍是單檔／整批 50 MiB，編輯文字依既有 ZIP 解壓預算最多 200 MiB UTF-8 bytes。
 
-> ⚠️ **`.env.production` 必須列出全部 `VITE_` 變數**。Vite 會先載入 `.env`（開發用的 localhost 值）再以 `.env.production` 覆蓋，漏掉任何一個變數就會沿用開發值，而且不會有任何警告。
+畫面依序顯示準備、上傳、排隊、重新偵測。雲端正文從 Cleaner 直傳私有桶，API 僅傳 UUID、SHA256、大小與內容版本。完成前不可送審、預覽或審批；完成後正文、PII 計數及稽核一起更新。編輯與初次清洗共用一個 worker，不因新增佇列多開完整模型。
 
-> 💡 **前端直接呼叫後端網域**，不透過 Hosting 轉送。`firebase.json` 的轉址規則只負責單頁應用的路由（所有路徑都交給 `index.html`）。因此**後端必須將前端網址加入 CORS 白名單**，見第 9-3 章。靜態資源（`assets/**`）設為長期快取、其餘路徑設為不快取，確保改版後使用者立即拿到新版。
+關閉／重整後可回同一任務查看背景狀態。上傳中斷時保留草稿並重試同一筆儲存；也可按「取消本次儲存」再重新儲存。偵測失敗或版本衝突會保留先前已發布內容；保留目前草稿，重新載入比較後再送出。取消已完成工作不會還原正文；不提供未核准的版本復原或自動清桶。
 
-> ⚠️ **若前端網址與預設不同**，請先修改 `.env.production` 中的 `VITE_ADMIN_URL` / `VITE_CLEANER_URL`。這兩個值控制 Admin 與 Cleaner 之間的跳轉，填錯會導致跳轉連到錯誤位址。
+全文 GET 由 RAG→API→瀏覽器串流，避免 HTTP/1 非串流 32 MiB 回應限制；前方 CDN／反向代理亦須停用此路徑的緩衝。正式環境須實測超過 32 MiB 的完整讀取與尾端內容，不能只驗上傳。參考 [Cloud Run 限制](https://docs.cloud.google.com/run/quotas)。
 
-4. 在 Firebase Console →「Hosting」**新增 2 個網站**：`cyberkonsult-admin`、`cyberkonsult-cleaner`
+正式網域須同時列入桶 CORS 與 `RAG_UPLOAD_ALLOWED_ORIGINS`。本機 HTTP emulator 僅供隔離測試，正式前端只接受 `https://storage.googleapis.com` 授權 URI。
 
-> 💡 `cyberkonsult` 是專案的預設站台，建立專案時就自動存在，不需另外新增；本文件將它配置給 Chatbot（面向終端使用者，網址最簡潔）。
+## 7. 建置與部署三個前端
 
-5. 在 Cloud Shell 綁定站台代號（**只需執行一次**）：
+目前採 Firebase Hosting 三網站，前端**直接呼叫 API 網域**；`firebase.json` 只有 SPA 轉址，沒有 API 反向代理。
+
+Console → Firebase → 選同一個已確認專案 → Hosting，確認三個網站；若新建環境，建立獨立網站並綁定 target。請在發布用乾淨 checkout 操作，避免改動原工作目錄的 `.firebaserc`。
 
 ```bash
-firebase target:apply hosting chatbot cyberkonsult
-firebase target:apply hosting admin   cyberkonsult-admin
-firebase target:apply hosting cleaner cyberkonsult-cleaner
+firebase target:apply hosting chatbot '填入Chatbot網站ID' --project "$PROJECT_ID"
+firebase target:apply hosting admin '填入Admin網站ID' --project "$PROJECT_ID"
+firebase target:apply hosting cleaner '填入Cleaner網站ID' --project "$PROJECT_ID"
 ```
 
-6. 建置與部署。**三個站台各自獨立**，可以只更新其中一個：
+在**乾淨發布 checkout 根目錄**建立僅含公開網址的 `.env.production`，不可複製開發 `.env` 或整份正式機密檔：
+
+```dotenv
+VITE_API_BASE_URL=https://填入API主機
+VITE_WS_URL=https://填入API主機
+VITE_ADMIN_URL=https://填入Admin主機
+VITE_CHATBOT_URL=https://填入Chatbot主機
+VITE_CLEANER_URL=https://填入Cleaner主機
+```
+
+`VITE_WS_URL` 是 Socket.IO 的 HTTPS base URL；API 對 RAG 的 `FASTAPI_WS_URL` 才是 WSS。三個 Vite 設定都以根目錄為 envDir，漏填會可能沿用開發 localhost；`VITE_` 值會公開在瀏覽器，不得含 key。
 
 ```bash
-# ---- Chatbot ----
-pnpm --filter @oda-cyber/chatbot build
-firebase deploy --only hosting:chatbot
-
-# ---- Admin ----
-pnpm --filter @oda-cyber/admin build
-firebase deploy --only hosting:admin
-
-# ---- Cleaner ----
-pnpm --filter @oda-cyber/cleaner build
-firebase deploy --only hosting:cleaner
+pnpm install --frozen-lockfile
+pnpm --filter @oda-cyber/contracts build
+pnpm --filter @oda-cyber/admin --filter @oda-cyber/chatbot --filter @oda-cyber/cleaner build
+firebase hosting:channel:deploy '填入候選頻道名稱' \
+  --only chatbot,admin,cleaner --expires 7d --project "$PROJECT_ID"
 ```
 
-需要三個一次全部更新時：
+Preview channel 仍會呼叫編譯進去的 API，不會自動隔離後端；應指向獨立預備 API。第一次取得三個頻道的實際網址後，回填 `VITE_ADMIN_URL`、`VITE_CHATBOT_URL`、`VITE_CLEANER_URL`，重新建置並再部署至同名頻道；把這三個實際 origins 加入 API HTTP／WS 白名單，跨網站 SSO 才會連到同一組預備介面。不能把測試寫入正式資料庫。
+
+部署前核對三份 dist 沒有 localhost、私鑰或開發 API；在瀏覽器檢查 API 請求、SSE、Socket.IO、登入刷新與跨站跳轉。不能只測首頁 HTTP 200。正式切換後改用正式公開網址重建並完成同樣檢查，再發布：
 
 ```bash
-pnpm --filter "@oda-cyber/chatbot" --filter "@oda-cyber/admin" --filter "@oda-cyber/cleaner" build
-firebase deploy --only hosting
+firebase deploy --only hosting:chatbot,hosting:admin,hosting:cleaner --project "$PROJECT_ID"
 ```
 
-> 💡 建置指令**不需要**再手動帶 `VITE_API_BASE_URL=`。Vite 在 production 模式會自動讀取專案根目錄的 `.env.production`。
+多網站與 preview 命令依 [Firebase 官方說明](https://firebase.google.com/docs/hosting/multisites)。若要用自訂網域，先完成 DNS／TLS 與三端所有 URL、CORS、WS origins，再重建前端；不要只改 DNS。
 
-> 📌 **前端與後端部署互相獨立**：前端以上述指令部署，後端三個服務走各自的 Cloud Build 設定檔（專案根目錄的 `cloudbuild.api.yaml`、`cloudbuild.rag.yaml`、`cloudbuild.searxng.yaml`，設定方式見各檔開頭註解）。只改前端畫面時不需要動後端；只改後端時，前端也不必重新部署。
+## 8. GCP 必做驗證
 
-### 9-3 回填 CORS 設定
+### 8.1 機器與人工操作分開記錄
 
-前端直接呼叫後端網域，因此**後端必須放行這三個前端網址**，否則瀏覽器會擋下所有 API 請求——畫面打得開，但登入與所有功能都會失敗。
-
-**設定兩個環境變數**（皆為逗號分隔，結尾不可有斜線）：
+在 repo 根目錄檢查 API；RAG 從有權限及正確 VPC 路徑的操作者環境檢查。以下 `API_URL`／`RAG_URL` 是實際 HTTPS 網址：
 
 ```bash
-CORS_ORIGINS=https://cyberkonsult.web.app,https://cyberkonsult-admin.web.app,https://cyberkonsult-cleaner.web.app
-
-# WebSocket（清洗任務進度推播）。僅 Admin 與 Cleaner 使用，Chatbot 不需要。
-WS_CORS_ORIGINS=https://cyberkonsult-admin.web.app,https://cyberkonsult-cleaner.web.app
+export API_URL='填入API完整HTTPS網址'
+export RAG_URL='填入RAG完整HTTPS網址'
+curl --fail --silent --show-error "$API_URL/health/live"
+curl --fail --silent --show-error "$API_URL/health/ready" | node scripts/check-readiness.mjs
+curl --fail --silent --show-error "$RAG_URL/health/ready" | node scripts/check-readiness.mjs
+curl --include --request OPTIONS "$API_URL/api/auth/login" \
+  --header 'Origin: https://填入Admin主機' \
+  --header 'Access-Control-Request-Method: POST' \
+  --header 'Access-Control-Request-Headers: content-type,authorization,x-oda-auth-session-protocol'
 ```
 
-**設定位置依後端的部署方式而定：**
+記錄 HTTP 狀態及 JSON；`ready` 必須為 `status=ready` 且每項依賴 up。API `/health` 仍可能以 200 回報 degraded，不能當可用證據。登入路徑是 `/api/auth/login`，不是舊手冊的 `/api/v1/auth/login`。
 
-| 後端部署方式 | 設定位置 | 生效方式 |
-|-------------|---------|---------|
-| Cloud Run | 服務 →「編輯並部署新修訂版本」→ 環境變數 | 部署新修訂版本 |
-| 以 `scripts/dev-start.sh` 啟動 | **該機器的 `.env`** | 重新啟動服務 |
-| Docker Compose | `docker-compose.prod.yml` 的 `environment` 或 `env_file` | `docker compose up -d` |
+| 驗證範圍 | 實際操作與預期 |
+| --- | --- |
+| 登入／角色 | 六角色登入、錯誤密碼／無權限拒絕、強制改密碼、Access Token 刷新；Admin 與 Cleaner 可各有不同帳號，切換不覆蓋原頁草稿 |
+| 認證協定 | `/api/auth/refresh` 必須帶 `X-ODA-Auth-Session-Protocol: 2`；舊協定收到 426，新協定可刷新；跨分頁登出／撤銷後 HTTP、WS 都失效 |
+| 完整清洗 | 上傳中英文合成資料，含不能只靠正規式辨識的人名；分類、完整模型偵測、大檔、下載內容正確；偵測／模型失效必須拒絕，不能顯示零風險成功 |
+| 部分成功與復原 | 一成功一失敗批次只允許成功檔下載／送審／入庫；同一次操作重送不重建任務，取消及完成任務不復活 |
+| 審核與知識庫 | 清洗者編輯正文／標籤／品質→送審→另一審核者退回→重送→批准→入庫；同人審批拒絕，審核中凍結，聊天引用只連到正確成功來源 |
+| 聊天 | 三模式、多輪、真 Embedding／reranker／回答、SSE、來源、刷新後保存、全部本人標題歷史搜尋；不能看到其他人的歷史 |
+| 上傳大小與下載 | 修正後的真實 GCP 全路徑驗證上限附近與超限檔案；雲端走直傳、批次確認、ZIP 及下載；本機 multipart 另驗，不只測 1 MB |
+| WS／斷線 | 清洗進度、超時重連及換執行個體仍一致；核對選定的 Socket.IO transport／多機方案，Cloud Run session affinity 不能取代共享狀態或修復 polling session 遺失 |
+| 資料保護 | 外網不能呼叫 RAG／搜尋，缺內部 token 的 HTTP／WS 拒絕；原始檔／桶不公開，日誌不含 token、正文或密碼 |
+| GDrive | 沒有啟用同步、排程或繞過清洗審核的新入庫路徑 |
 
-> ⚠️ **`scripts/dev-start.sh` 只會載入 `.env`**（見其 `load_env_file()`），**不會讀 `.env.production`**。以該腳本啟動服務時，設定必須寫在 `.env`，寫在 `.env.production` 不會生效。
+以上用合成資料，外部模型呼叫先確認供應商、金額／次數上限；禁止自行外送本機真實資料。正式功能品質與辨識準確度仍需業務判斷，不以健康檢查取代。
 
-> ⚠️ **改完必須重新啟動服務**。後端在程序啟動時讀取環境變數（`apps/api/src/config/cors.config.ts`），執行中修改設定檔不會生效。
+### 8.2 故障演練與容量
 
-**驗證是否生效**（不需開瀏覽器）：
+只在隔離預備環境做受控故障；不直接關閉正式 DB／刪 Pod／破壞真資料。
+
+1. 清洗到中途停止一個工作行程；新行程應於 lease 到期後接手，保留已完成與失敗檔；記錄實測秒數，不把本機約 32 秒當雲端保證。
+2. 中斷 DB／Qdrant 連線再恢復；ready 應反映不可用與恢復，不能宣告假就緒、無限重建任務或重複入庫。
+3. 在不同 RAG 行程讀取相同產物並下載；驗證跨儲存的 DB pointer 與檔案實際存在。
+4. WebSocket／SSE 斷線、JWT 到期、服務改版後重連；原帳號、草稿與聊天對象不串線。Cloud Run 串流仍有 request timeout，長連線不能假定永不中斷。
+5. 以實際 GCP CPU／RAM 量測登入、查詢、聊天、完整模型清洗與混合負載，記錄 P95、錯誤率、RSS、佇列等待、DB connections 及成本；未確認吞吐目標前不擅訂達標結論。
+6. 還原 DB＋Qdrant＋檔案至隔離目標，量測恢復時間與一致性；記錄可容忍的資料遺失時間是否符合已核准目標。
+
+失敗時留在預備環境修復並重跑受影響路徑；不要為求通過關閉模型、權限檢查或縮小既有功能。
+
+## 9. 正式發布及復原
+
+### 9.1 正式切換順序
+
+1. 發布負責人確認本機品質、隔離預備全流程、真實資料搬移演練與維護安排；另取得實際雲端操作授權。
+2. 記錄三服務原 revision／digest／secret 版本及三個 Hosting release，選定相容的回退版本；完整 secret 值不得存入 docs。
+3. 管制所有寫入入口、排空任務並停止舊 worker；沒有已驗證的一鍵維護模式，不可只封 UI 就假定停寫。
+4. 依資料搬移手冊建立一致備份，在新空目標 DB／私有桶／向量資源還原、016 升級與比對，完成五個帳號目標密碼重設；舊資料與來源保留。三筆原檔尚未找回時不得將不完整搬移視為通過。
+5. 對 SearXNG、RAG、API 分別執行第 6.3 節的 candidate／activate／promote，逐次核對 manifest、證據與實際目前 revision。candidate 只作探針；activate 才啟用業務及背景工作，兩者不可混用。
+6. API **一次切換至新版 100%**；確認舊 tag 入口及既有長連線已關閉，不留可接受舊認證協定的存活入口。
+7. 使用正式網址重建／發布三前端，完成正式網域的登入、刷新、直傳、清洗審核、入庫及聊天，再恢復使用者入口。
+8. 初期觀察 30～60 分鐘核心操作，並保留至少一個完整業務週期紀錄。此為觀察建議，不代表已有長期穩定性保證。
+
+本版 refresh protocol 2 不能與缺少 rollout fence 的舊版一般 5%／95% 分流。相容回退版本也必須有同一認證拒絕邊界、GCS 參照、016 schema 及背景編輯鎖支援；見 [認證協定發布限制](./deployment.md#認證協定-rollout-fence)。不要繞過發布工具用 `latest` 或未驗證 revision 切流。
+
+### 9.2 故障時怎麼處理
+
+立即停止發布的情況：PII 漏處理卻顯示成功、越權／跨帳號資料、錯誤審批／重複入庫、資料遺失、持續 ready 失敗、核心功能不可用。保留受影響任務與證據，不批次刪檔／reset。
+
+| 故障 | 復原方法與限制 |
+| --- | --- |
+| API 新版錯誤 | 僅切回已回補相同 protocol 2 fence、且與現有 schema 相容的 revision；沒有這個版本就停入口並往前修復，不回退任意舊版 |
+| RAG 新版錯誤 | 先停止新任務與編輯並排空／停止候選 worker，再切至與 `016`、背景編輯鎖、完整模型及 GCS 儲存格式相容的版本。0% HTTP 流量不會自動停止背景工作 |
+| 前端發布錯誤 | Firebase Console → 對應網站 → release history → 選已驗證相容版本 Rollback；三端各自處理且保持 protocol 2／正確 origins |
+| `014` 以後資料庫問題 | 不 downgrade。保留 schema 往前修正；若必須還原，先停止寫入，將一致備份還原到另一組 DB／桶／Qdrant，驗證後再共同切換連線 |
+| DB／向量／檔案不一致 | 保留來源環境，停止相關寫入；依同一停寫點的 manifest 還原及比對。不得只把 DB 復原到昨天卻仍指向今天覆寫的檔案 |
+| 外部模型或搜尋異常 | 查額度、供應商狀態與網路出口；不得把空來源／零偵測冒充成功。供應商切換與重新嵌入需另評估相容性 |
+
+相容 revision 的流量回退範例：
 
 ```bash
-curl -sI -X OPTIONS https://<你的後端網域>/api/v1/auth/login \
-  -H "Origin: https://cyberkonsult-admin.web.app" \
-  -H "Access-Control-Request-Method: POST" | grep -i access-control-allow-origin
+export COMPATIBLE_API_REVISION='填入已驗證相容的API修訂版本'
+gcloud run services update-traffic "$API_SERVICE" --project="$PROJECT_ID" --region="$REGION" \
+  --to-revisions="$COMPATIBLE_API_REVISION=100"
 ```
 
-有回傳 `access-control-allow-origin` 那一行即表示放行成功；沒有任何輸出就是還沒生效。
+不要只把流量切回去就宣布結束：保留 0% 流量 revision 的最低執行個體、候選 tag、長連線或 worker 仍可能有作用。維運需在事先核准的停用流程中確認舊 worker 已停止；刪 revision 或改 IAM 等操作另核對影響與授權。Firebase 回退方法參考 [官方 CLI／Console 說明](https://firebase.google.com/docs/cli)。
 
-### 9-4 驗證
+## 10. 日常監控與備份
 
-| 檢查項 | 預期結果 |
-|--------|---------|
-| 開啟 Chatbot 網址 | 顯示登入畫面 |
-| 用預設帳號登入 | 成功進入聊天介面 |
-| 送出一個問題 | 有串流回覆（可能需先匯入知識庫） |
-| 瀏覽器開發者工具 | 無 CORS 錯誤 |
+Console → Monitoring 建立儀表板／告警，指定實際收件人並送測試通知。至少監看：API 可用性與 5xx、ready 的 DB／retrieval、登入刷新失敗與 426、SSE／WS 重連、清洗失敗／佇列等待／lease 接手、記憶體與容器重啟、SQL connections／磁碟、Qdrant 容量、儲存存取失敗、外部模型額度及費用。
 
----
+內部 RAG 不能靠任意公網 uptime check 直接測；由正確網路內的探測或 API ready 與受控合成操作監看。告警連到 [運維手冊](./runbook.md)，並填處置人與回應時間。只存在日誌、沒有人收到告警不算完成。
 
-## 第 10 章：驗證與維運
+| 頻率 | 操作 |
+| --- | --- |
+| 每日 | 查備份／PITR 成功、核心錯誤、卡住任務、磁碟與費用；不以自動重試掩蓋一直失敗的同一檔 |
+| 每次發布 | 保存來源 SHA、映像 digest、secret 版本、schema、前端 release、驗證及回退結果 |
+| 定期還原演練 | DB／Qdrant／uploads／output 一起還原至隔離環境，記錄實際恢復時間、資料完整性與缺口；依正式核准頻率執行 |
+| 機密輪換 | 在受控流程更新兩端 key／secret 版本，驗證登入、HTTP／WS 及現有 session 行為後才停用舊版本 |
 
-### 10-1 整體功能驗收
+舊 [備份策略](./backup-strategy.md) 的 POC RTO 4 小時／RPO 24 小時、collection 名稱及路徑不能直接當 GCP 正式設定。RTO 是可接受的恢復時間，RPO 是最多可容忍的資料遺失時間；正式值、保留期、HA 與責任人需由 Jake／維運核准並完成演練。舊手冊的 US$100～110 月費不再適用完整模型配置，需以實際區域、常駐資源、NAT、SQL、備份、Storage、日誌及模型用量重估。
 
-| # | 情境 | 操作 | 預期結果 |
-|---|------|------|---------|
-| 1 | 登入 | 用 `admin@oda-cyber.com` 登入 Admin | 進入管理後台 |
-| 2 | 聊天 | Chatbot 提問「什麼是釣魚信件」 | 逐字串流回覆 |
-| 3 | 知識庫檢索 | 同上，觀察回覆下方 | 顯示引用來源與信心度標籤 |
-| 4 | 檔案上傳 | Cleaner 上傳測試檔案 | 上傳成功，出現在清單 |
-| 5 | 清洗流程 | 啟動清洗任務 | 進度更新，產出可下載 |
-| 6 | 稽核紀錄 | Admin 查看稽核日誌 | 有上述操作的紀錄 |
+## 11. 發布紀錄與交接清單
 
-### 10-2 匯入知識庫資料
+以下欄位放在私密發布紀錄；可公開的摘要才附在文件，不保存 token／連線密碼／原始個資。
 
-現有種子資料需匯入 Qdrant。用 Cloud Shell：
+- 環境、專案／區域、發布人、核准人、維護開始／結束時間。
+- 主程式／docs commit、lockfile、模型版本、三個 Build ID、image digest 及 Run revisions。
+- 前端三個 site ID／release、實際 API／SSO／WS origins、secret **ID 與版本**。
+- PG 版本、Prisma／Alembic 狀態、備份 ID／時間、隔離還原與資料比對結果。
+- Qdrant collection／模型／維度、snapshot、uploads／output manifest、儲存方案驗證。
+- 第 8 節實際操作／故障演練／容量結果、告警送達、相容回退版本與復原結果。
+- 已知限制、人工待驗、負責人及未完成項；未完成的功能不能標成正式驗收通過。
 
-```bash
-cd python/rag-service
-# 設定連線至 Cloud Run 的 RAG 服務，或直接在 Cloud Shell 連 Qdrant 內部 IP
-# 詳細指令請洽開發方（需帶 X-Internal-Token）
-```
-
-> 開發方會另外提供匯入腳本與操作說明。
-
-### 10-3 設定監控告警
-
-1. 左側 ☰ →「**Monitoring**」→「**快訊**」→「**建立政策**」
-2. 建議至少設定 3 條：
-
-| 告警名稱 | 條件 | 通知門檻 |
-|---------|------|---------|
-| Cloud Run 錯誤率過高 | 5xx 回應比例 | 連續 5 分鐘 > 5% |
-| Cloud SQL 連線數過高 | 連線數 | > 80% 上限 |
-| Qdrant 虛擬機停止 | 執行個體正常運作時間 | 中斷 > 2 分鐘 |
-
-3. 通知管道設定您的電子郵件
-
-### 10-4 成本控管
-
-1. 左側 ☰ →「**帳單**」→「**預算與快訊**」→「**建立預算**」
-
-| 欄位 | 建議值 |
-|------|--------|
-| 預算金額 | US$150／月 |
-| 快訊門檻 | 50%、90%、100% |
-
-### 10-5 月費明細（預估）
-
-| 項目 | 規格 | 月費（US$） |
-|------|------|-----------|
-| Cloud SQL | db-g1-small + 20GB SSD | ~28 |
-| GCE 虛擬機 | e2-medium + 30GB 磁碟 + 快照 | ~32 |
-| Cloud Run（RAG） | 1 vCPU / 2GB，常駐 1 執行個體 | ~35 |
-| Cloud Run（API + SearXNG） | 可縮至零 | ~5 |
-| Cloud Storage | Standard，用量小 | ~1 |
-| Artifact Registry | 3 個映像檔 | ~1 |
-| Secret Manager | 8 個密鑰 | <1 |
-| Firebase Hosting | 免費額度內 | 0 |
-| **合計** | | **~103** |
-
-**省錢調整**：若可接受背景清洗任務延遲，將 `oda-rag` 的「執行個體數量下限」改為 `0`、CPU 分配改為「僅在處理要求時」，可省約 US$30／月。
-
-### 10-6 日常維運
-
-| 工作 | 頻率 | 做法 |
-|------|------|------|
-| 檢查備份 | 每週 | Cloud SQL →「備份」分頁；Compute Engine →「快照」 |
-| 檢視錯誤記錄 | 每週 | Cloud Run → 各服務 →「記錄」分頁 |
-| 更新 Qdrant | 每季 | 暫時加回外部 IP → SSH → `docker pull` + 重啟容器 → 移除外部 IP |
-| 更新應用程式 | 依需求 | 重新執行第 7 章建置（改用 `v2` 標籤）→ Cloud Run 部署新修訂版本 |
-| 檢視成本 | 每月 | 帳單 →「報表」 |
-
-### 10-7 疑難排解
-
-| 症狀 | 可能原因 | 檢查方向 |
-|------|---------|---------|
-| Cloud Run 顯示啟動失敗 | 環境變數缺漏、密鑰權限不足 | 看「記錄」分頁的錯誤訊息；確認服務帳戶有 Secret Manager 存取權 |
-| API 連不到資料庫 | Direct VPC egress 未設定 | 檢查「網路」分頁是否已選 `oda-vpc` / `oda-subnet-run` |
-| RAG 連不到 Qdrant | 防火牆或 IP 錯誤 | 確認防火牆規則的目標標記為 `qdrant`；確認填的是**內部** IP |
-| 前端呼叫 API 失敗 | CORS 未放行，或 API 網址錯誤 | 先用 9-3 章的 `curl` 驗證 CORS；再確認 `.env.production` 的 `VITE_API_BASE_URL` 與實際後端網域相符（改動後需重新建置前端） |
-| 檔案上傳失敗 | 儲存桶掛載或權限 | 確認「磁碟區」分頁掛載路徑為 `/mnt/storage`；確認服務帳戶有 Storage 物件使用者角色 |
-| 清洗任務卡住不動 | CPU 被節流 | 確認 `oda-rag` 的 CPU 分配為「**一律分配**」且執行個體下限為 `1` |
-
-### 10-8 已知待辦
-
-| # | 項目 | 負責方 | 狀態 |
-|---|------|--------|------|
-| 1 | BM25／Embedding 雙後端改造 | 開發方 | ✅ **2026-08-03 完成**（見第 6 章） |
-| 2 | `docker/searxng/Dockerfile` | 開發方 | ✅ **2026-08-03 完成**（設定檔本就存在，補上 Cloud Run 用的 Dockerfile 並修正 limiter 設定） |
-| 3 | 知識庫匯入腳本 | 開發方 | 📋 待辦，見 10-2 |
-| 4 | 自訂網域與憑證 | 依需求 | 📋 目前使用 Firebase 預設網址 |
-| 5 | BM25 重新索引留下舊詞條 | 開發方 | ✅ **2026-08-03 修正**：`add_document` 於寫入前先清除該 `doc_id` 的舊詞條，兩後端同步修正。已加回歸測試 `TestReindexDropsStaleTerms`（撤掉修正即失敗，確認非偽測試） |
-
----
-
-## 附錄：升級到正式營運
-
-本文件為 POC 規格。日後升級為正式營運時，**架構不需重建**，只需調整下列參數：
-
-| 項目 | POC 設定 | 正式營運設定 |
-|------|---------|-------------|
-| Cloud SQL 可用性 | 單一可用區 | **多可用區**（自動容錯移轉） |
-| Cloud SQL 規格 | db-g1-small | db-custom-2-7680 或以上 |
-| Cloud Run（API）下限 | 0 | **1**（消除冷啟動） |
-| Cloud Run（RAG）上限 | 1 | 3 以上（需先將 WebSocket 改為 Pub/Sub 廣播） |
-| 背景清洗任務 | in-process | 改用 Cloud Tasks + Cloud Run Jobs |
-| Qdrant | 單機 | 多節點叢集或改用 Qdrant Hybrid Cloud |
-| 監控 | 基本告警 | 完整 SLI／SLO 與值班流程 |
-| 前端網域 | Firebase 預設 | 自訂網域 + 憑證 |
-
----
-
-## 相關文件
-
-| 文件 | 路徑 |
-|------|------|
-| 本機開發環境設定 | `docs/03-operations/dev-environment-setup.md` |
-| 既有 Docker 部署指南 | `docs/03-operations/deployment.md` |
-| 維運手冊 | `docs/03-operations/runbook.md` |
-| 備份策略 | `docs/03-operations/backup-strategy.md` |
-| 災害復原檢查表 | `docs/03-operations/dr-checklist.md` |
+**目前狀態：部署目標與完整搬移範圍已確認，程式與工具正依七項條件完成本機驗證；真 GCP 資源、IAM／CORS、資料傳輸、正式切換及雲端穩定性尚未執行。** 實際品質完成與環境阻擋以最新驗證紀錄為準，不以本手冊代替執行證據。

@@ -9,7 +9,7 @@ owner: ODA Cyber Konsult
 
 > 本文件涵蓋 RAG 資料去識別化子系統的完整 API 規格，包含檔案上傳、去識別化任務、結果下載及 WebSocket 即時通知。去識別化規則由系統內建固定規則 `get_default_rules()` 提供，不可動態配置。
 >
-> **使用範圍**：本 API 僅供系統管理員使用，用於處理即將匯入 RAG 知識庫的訓練資料。
+> **使用範圍**：各端點依 NestJS 角色授權；上傳為 `admin`／`data_cleaner`，審核依 Maker-Checker 階段分工。供處理即將匯入 RAG 知識庫的資料，不開放匿名使用。
 
 ## 目錄
 
@@ -344,6 +344,26 @@ curl http://localhost:3051/api/v1/upload/a1b2c3d4-e5f6-7890-abcd-ef1234567890
 PATCH 與建立清洗任務會鎖定同一筆檔案資料，確保併發時只會得到「先完成分類再建立任務」或「任務建立後拒絕改分類」兩種結果。
 
 ---
+
+### Cloud Run 直傳（2026-10-25）
+
+`GET /api/v1/upload/transport` 回傳 `mode=gcs|multipart` 與 `max_batch_bytes=52428800`。同一角色限制適用準備、確認、取消，皆需有效 JWT、目前角色與原頁身分。
+
+| NestJS 介面 | 請求／用途 | 結果與限制 |
+| --- | --- | --- |
+| `POST /api/v1/upload/batches` | `{batchId: UUID, files: [{name, size, sha256}]}`；size 為整數bytes，sha256為64位小寫hex，1～500檔 | 實際 actor 由 JWT 注入，origin 由 request header 取得；禁止自報 actor；同batchId不同描述409，錯擁有者404，逾期410 |
+| `POST /api/v1/upload/batches/:batchId/complete` | 無使用者自報身分；檢查所有 staging objects | 固定 generation、實際大小／全批50MiB、SHA、MIME／ZIP及內容型別後才建立；同batch重放回相同files／IDs |
+| `POST /api/v1/upload/batches/:batchId/cancel` | 取消尚未完成批次 | 已取消不可late finalize，完成批次409；不廣泛刪除物件 |
+
+準備回應含 `batch_id`、`completed`、`uploads: [{index, upload_url, size, uploaded}]`；已完成批次另含 `result`，不重傳。建立 session 若收到明確 412，伺服器只在既有固定 generation 的實際大小、SHA 均相符時回 `uploaded=true`、`upload_url=null`，瀏覽器跳過該檔 PUT，仍經原確認流程；錯誤內容拒絕且不覆寫。session URI 為 bearer 機密，瀏覽器只對允許的 HTTPS Storage 主機 PUT；不可帶 API JWT、寫日誌或在錯誤時退回大檔 API POST。
+
+只有批次 API 的明確 410 允許同頁下一次重試建立新批次，已選檔案保留；503、409 或回應遺失沿用原批次 ID。準備端點的 JSON 描述資料限 2 MiB，其餘 JSON 維持 100 KiB；500 個合法最長檔名不因原預設解析上限遭拒。
+
+NestJS 使用 camelCase DTO，轉送 RAG 的 `batch_id`／`actor_id` 為 snake_case。完成回應沿用原 `UploadResultResponse`，空 ZIP／完全略過保留 `files=[]` 與 errors；部分成功保留成功檔及略過原因。客戶端不因空批次建立清洗任務。
+
+批次預設一小時；Cloud Storage grant 可能更久才能失效，但只可寫入私有 staging，無有效目前身分不能完成確認。暫時儲存故障回503並保留同批次重試。完整模型／libmagic 在正式容器必須可用，缺能力不接受成功結果。
+
+檔案來源與清洗產物存為 `gcs://bucket/encoded-key#generation`；業務名稱／標籤仍在 DB。預覽、審核、單檔／ZIP下載及入庫透過同一 storage boundary；清洗成果只有 live lease 可寫入 DB pointer。候選模式只開health，不接受此處任何HTTP／WS業務介面。完整實作／驗證邊界見 [GCP 補齊範圍](../gcp-readiness.ref.md)。
 
 ## Clean API - 清洗操作
 
