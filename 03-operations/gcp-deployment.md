@@ -219,9 +219,11 @@ Resumable session URI 是機密，只放瀏覽器記憶體，不記日誌。登�
 
 | 位置 | 必要一般設定 |
 | --- | --- |
-| RAG | `RAG_DEBUG=false`、`RAG_STORAGE_BACKEND=gcs`、`RAG_GCS_BUCKET`／`RAG_GCS_PREFIX`、`RAG_UPLOAD_ALLOWED_ORIGINS`、`RAG_BM25_BACKEND=postgres`、`RAG_CACHE_BACKEND=postgres`、`RAG_REQUIRE_FULL_MODELS=true`、`RAG_MAX_WORKERS=1`、`RAG_GDRIVE_ENABLED=false`、私有 Qdrant host／port／collection、原本 Embedding 模型／維度及 LLM 設定 |
+| RAG | `RAG_DEBUG=false`、`RAG_STORAGE_BACKEND=gcs`、`RAG_GCS_BUCKET`／`RAG_GCS_PREFIX`、`RAG_UPLOAD_ALLOWED_ORIGINS`、`RAG_BM25_BACKEND=postgres`、`RAG_CACHE_BACKEND=postgres`、`RAG_REQUIRE_FULL_MODELS=true`、`RAG_MAX_WORKERS=1`、`RAG_GDRIVE_ENABLED=false`、私有 Qdrant host／port／collection 及 `RAG_QDRANT_HTTPS`、原本 Embedding 模型／維度及 LLM 設定 |
 | API | `NODE_ENV=production`、`FASTAPI_BASE_URL=https://實際RAG主機`、`FASTAPI_WS_URL=wss://實際RAG主機`、`SEARXNG_URL`、三前端 `CORS_ORIGINS`、Admin／Cleaner `WS_CORS_ORIGINS`、原本 LLM 設定 |
 | Secrets | API `DATABASE_URL`／`JWT_SECRET`／`INTERNAL_API_KEY`／模型 key；RAG `RAG_DATABASE_URL`／`RAG_INTERNAL_API_KEY`／Qdrant key／模型 key；SearXNG `SEARXNG_SECRET` |
+
+向量主機沒有設 TLS 時，`RAG_QDRANT_HTTPS` 填 `false`。用戶端只要帶金鑰就走加密連線，本機位址以外不會自動改回一般連線；不填時 RAG 的就緒檢查會停在 `retrieval: down`。這個值只接受 `true`／`false`，留空會在啟動時被拒絕。填 `false` 代表金鑰在專用網路內以未加密方式傳送，防護來自防火牆只放行 Cloud Run 子網路；要加密須先替向量主機配置憑證，再改為 `true`。
 
 `INTERNAL_API_KEY` 與 `RAG_INTERNAL_API_KEY` 指向相同內部密鑰。RAG 不接受本機 SQLite／local storage 當 Cloud Run 正式配置。`RAG_CANDIDATE_MODE`／`RAG_WORKER_ENABLED` 由發布階段自動設定，不能以流量 0% 推論無背景作業。
 
