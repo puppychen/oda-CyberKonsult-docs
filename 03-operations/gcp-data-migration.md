@@ -67,6 +67,16 @@ uv run --no-sync --package rag-service -m rag_service.operations.move_data --hel
 
    來源低於 `014` 時還沒有 lease 欄位，匯出工具的 lease 檢查對升級後的副本一定通過；「處理中任務為 0」要以這一步為準。
 2. 用與伺服器相同主版本的 `pg_dump` 匯出來源，還原到**新的空資料庫**（中繼副本）。不沿用既有資料庫，不覆寫來源。
+   Cloud SQL 會在每個新資料庫預先建立自己的 schema 與擴充套件，整庫還原會因物件已存在而整筆取消；只匯出 `public` 也會因匯出檔帶有 `CREATE SCHEMA public` 而失敗。做法是整庫匯出、還原時只取應用程式所在的 `public`：
+
+   ```bash
+   set -o pipefail   # 匯出失敗時整行要回報失敗，不能只看還原的結束碼；做完用 set +o pipefail 還原
+   # SOURCE_DB 是來源資料庫名稱，COPY_DB 是剛建立的中繼副本名稱（同一個執行個體、同一組帳號）
+   pg_dump --format=custom --no-owner --no-acl --dbname "$SOURCE_DB" \
+     | pg_restore --exit-on-error --single-transaction --no-owner --no-acl --schema=public --dbname "$COPY_DB"
+   ```
+
+   連線位址、帳號與密碼由 `PGHOST`／`PGPORT`／`PGUSER`／`PGPASSWORD` 安全注入，不寫在命令列。
 3. 把 `ODA_FINGERPRINT_DATABASE_URL` 改指向中繼副本，取指紋並比對。有任何差異就停止，保留兩個資料庫供查，不升級副本：
 
    ```bash
@@ -170,7 +180,15 @@ uv run --no-sync --package rag-service -m rag_service.operations.move_data resto
   --expect-database "$TARGET_DB_NAME"
 ```
 
-確認計畫後，同一命令加 `--apply --writes-frozen`。只接受空 DB，以單一交易還原全部 schema／資料；隨後逐表核對筆數與內容。重複 restore-db 會拒絕覆寫既有 DB，應先確認第一次結果。
+確認計畫後，同一命令加 `--apply --writes-frozen`。只接受空 DB（`public` 內沒有任何資料表），以單一交易還原 `public` 內的全部 schema／資料；代管服務在新資料庫預先建立的 schema 與擴充套件不還原、也不覆寫。隨後逐表核對筆數與內容。
+
+加 `--apply` 之前先看備份檔裡 `public` 以外還有什麼。只還原 `public` 代表其他項目會被略過且不會報錯，逐表核對也看不出來：
+
+```bash
+pg_restore --list "$BUNDLE/database.dump" | grep -vE '^;| public '
+```
+
+列出的只能是代管服務自己的 schema／擴充套件（Cloud SQL 實測是 `google_vacuum_mgmt` 的三項）；來源不是 Cloud SQL 時可能多一項內建的 `plpgsql`，可以忽略。出現應用程式用到的擴充套件或其他 schema 的物件就停下，先在目標資料庫補齊再還原。還原後另外比對來源與目標 `public` 的欄位、索引、限制條件定義與資料表擁有者；這幾項不在工具的核對範圍內。重複 restore-db 會拒絕覆寫既有 DB，應先確認第一次結果。
 
 來源 head `014` 保持原樣；工具也接受完整的 `015`／`016` 來源，更舊的來源依第 2.1 節改由中繼副本匯出。**只對還原後的目標**升級 `016`，新增直傳批次、背景編輯工作及內容版本欄位，不重洗歷史。安全注入指向同一目標的 `RAG_DATABASE_URL`，進入 `python/rag-service/`：
 

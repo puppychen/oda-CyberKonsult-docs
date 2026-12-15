@@ -100,13 +100,40 @@ E-F2結論只保證NLP子程序取消與容量；既有parser／anonymizer仍使
 
 最終工作樹上執行，紀錄 `phase0-final-regate3-20261215.log`：API 899 pass／12 skip；Admin 199 pass；Chatbot 168 pass；Cleaner 193 pass；RAG 1227 pass／28 skip；data pipeline 199 pass；發布與遷移工具 16 pass；ESLint 0 errors／90 warnings；`pnpm build` 5／5；docs-lint 通過。這是第三次執行：第二次全數通過後，提交前檢查要求把一個測試檔（`PagedText.test.tsx`）重新排版（只有換行），排版後整套重跑，結果相同。
 
-mypy 腳本在新增檔加入版控前回報 14 項，全是基準就有的缺型別定義檔、`BaseRoute.path` 與 namedtuple 命名，本批新增的一項已修。新增檔加入後同一腳本回報 80 項：執行期程式 21 項全是缺型別定義檔，沒有型別錯誤；測試檔 59 項列入後續整理。
+mypy 腳本在新增檔加入版控前回報 14 項，全是基準就有的缺型別定義檔、`BaseRoute.path` 與 namedtuple 命名，本批新增的一項已修。新增檔加入後同一腳本回報 80 項：執行期程式 21 項全是缺型別定義檔，沒有型別錯誤；測試檔 59 項列入後續整理。（這是 `python/pyproject.toml` 加入 psycopg2 設定之前的數字。）
 
 ### 本輪沒有重跑或尚未驗證
 
 - 需要真實 PostgreSQL／Qdrant／儲存模擬器的選用測試本輪沒有重跑；本輪修改沒有動到那些路徑，先前結果見上表。
 - 真實 Cloud SQL（PostgreSQL 18）上的行為：還原權限、延伸模組、`ALTER DATABASE … RENAME` 需要零連線、舊版本升到 014 對真實資料列、資料庫時區下登入階段的時間比較（執行個體未設定時區旗標，預期為 UTC），都在演練時確認。
 - Cloud Run 經 NAT 靜態 IP 連公開 IP 的 Cloud SQL、完整模型的實際記憶體與 CPU、值區 CORS／IAM、50 MiB 邊界同樣待演練。
+
+## 真實資料演練（2026-12-15 起，進行中）
+
+候選 `466d6a1`（`.gcloudignore` 補 `**/.turbo/`，上傳清單 423 檔皆在版控內；修正後第四次 Final Machine Re-gate 全過）建置三個映像後，以正式 Cloud SQL 的 `oda-cyber` 為來源開始演練。操作主機經 Cloud SQL Auth Proxy 連線，工具為 PostgreSQL 18.7 的 `pg_dump`／`pg_restore`。
+
+已完成（來源只讀取）：
+
+- 來源指紋：27 表、3870 列、無處理中工作（tasks：completed 26／failed 1／pending 6），指紋檔 SHA-256 `dc2b0b44…6c85`。
+- 中繼副本 `oda-cyber-copy-r1`（同一執行個體的新空資料庫）：指紋（各表筆數與內容雜湊）與來源比對 `identical: true`。指紋工具不含結構，另以臨時查詢比對欄位、索引、限制條件定義的雜湊與資料表擁有者，結果相同。
+- 只對副本執行 `012 → 014`，真實資料列升級成功；來源仍為 `012`。
+- 帳號唯讀檢查（副本）：10 個帳號、啟用中的管理員存在；4 個啟用帳號仍符合已知公開預設密碼（basic_user 1、data_reviewer 1、user 2）。
+- 來源 138 筆檔案紀錄中 135 筆為相對路徑；3 筆 `個人資料保護法施行細則.pdf` 的路徑在 `/tmp`（各 100000 bytes、無 TaskFile），與先前盤點的缺檔相同，仍會擋下匯出。
+
+演練發現並修正的兩個缺陷：
+
+| 現象 | 原因 | 修正 | 證據 |
+| --- | --- | --- | --- |
+| 還原到 Cloud SQL 新空資料庫時整筆交易取消 | Cloud SQL 在每個新資料庫預先建立 `google_vacuum_mgmt` schema 與擴充套件，整庫還原時物件已存在；改成只匯出 `public` 也會因 `CREATE SCHEMA public` 失敗 | `restore-db` 的 `pg_restore` 加 `--schema=public`，備份仍是整庫 | 同樣參數手動還原中繼副本成功並通過指紋比對。整合測試加入「兩邊都有平台 schema」的情境，本輪沒有可用的隔離環境，該情境尚未執行 |
+| 密碼含百分比編碼字元時 Alembic 一律中止，且錯誤訊息帶出完整連線字串 | `alembic/env.py` 把連線字串原樣交給 configparser，`%` 被當成插值語法 | 寫入設定前把 `%` 改成 `%%` | 新增 `test_alembic_env_url.py`（離線模式實際執行 Alembic）：改回舊寫法時失敗、修正後通過；副本 `012 → 014` 以正式連線字串執行成功 |
+
+第二項發生時連線字串出現在操作者終端機與演練紀錄檔，紀錄檔已遮蔽；是否輪換資料庫密碼由負責人決定。
+
+`466d6a1` 建置的三個映像不含這兩項修正，不可用於遷移或部署；要以含本批修正的新候選重建，並以新候選重跑 Final Machine Re-gate。
+
+本批另外處理兩個機器檢查本身的問題：變更檔型別檢查因缺少 psycopg2 的型別包而失敗，改在 `python/pyproject.toml` 對 psycopg2 忽略缺少的型別包；管理前端有 5 項整頁測試在電腦忙碌時超過預設 5 秒上限（單獨執行三次中也失敗一次），套用與清洗前端相同的上限（測試 20 秒、非同步查詢 5 秒）。
+
+尚未執行：匯出（需能連到原主機的 Qdrant，並先處理 3 筆缺檔）、還原到新空資料庫與 `016`、檔案與索引調整、向量還原、Cloud Run 候選版探針與使用流程、切換演練。
 
 ## Docker 資源事件與限制
 
