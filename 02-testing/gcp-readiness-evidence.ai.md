@@ -57,7 +57,7 @@ E-F2結論只保證NLP子程序取消與容量；既有parser／anonymizer仍使
 
 ## Final Review 與收尾（2026-12-15）
 
-候選凍結：主程式 base `db4e9143`、docs base `ef4d861e`，112 檔含 SHA-256，清單與各次機器檢查紀錄放在 repo 外的操作紀錄資料夾（`phase0-candidate-manifest-20261215.txt`、`phase0-baseline-gate-20261215.log`、`phase0-final-regate2-20261215.log`）。排除既有 `.gitignore`、`sonar-project.properties` 與 docs 下的稽核文件資料夾。
+候選凍結：主程式 base `db4e9143`、docs base `ef4d861e`，112 檔含 SHA-256，清單與各次機器檢查紀錄放在 repo 外的操作紀錄資料夾（`phase0-candidate-manifest-20261215.txt`、`phase0-baseline-gate-20261215.log`、`phase0-final-regate3-20261215.log`），實際提交的 106 檔清單為 `phase0-commit-manifest-20261215.txt`。排除既有 `.gitignore`、`sonar-project.properties` 與 docs 下的稽核文件資料夾。
 
 ### 依負責人決定調整發布工具
 
@@ -98,7 +98,9 @@ E-F2結論只保證NLP子程序取消與容量；既有parser／anonymizer仍使
 
 ### Final Machine Re-gate
 
-最終工作樹上執行，紀錄 `phase0-final-regate2-20261215.log`：API 899 pass／12 skip；Admin 199 pass；Chatbot 168 pass；Cleaner 193 pass；RAG 1227 pass／28 skip；data pipeline 199 pass；發布與遷移工具 16 pass；ESLint 0 errors／90 warnings；`pnpm build` 5／5；docs-lint 通過。mypy 腳本 14 項，全是基準就有的缺型別定義檔、`BaseRoute.path` 與 namedtuple 命名，本批新增的一項已修。
+最終工作樹上執行，紀錄 `phase0-final-regate3-20261215.log`：API 899 pass／12 skip；Admin 199 pass；Chatbot 168 pass；Cleaner 193 pass；RAG 1227 pass／28 skip；data pipeline 199 pass；發布與遷移工具 16 pass；ESLint 0 errors／90 warnings；`pnpm build` 5／5；docs-lint 通過。這是第三次執行：第二次全數通過後，提交前檢查要求把一個測試檔（`PagedText.test.tsx`）重新排版（只有換行），排版後整套重跑，結果相同。
+
+mypy 腳本在新增檔加入版控前回報 14 項，全是基準就有的缺型別定義檔、`BaseRoute.path` 與 namedtuple 命名，本批新增的一項已修。新增檔加入後同一腳本回報 80 項：執行期程式 21 項全是缺型別定義檔，沒有型別錯誤；測試檔 59 項列入後續整理。
 
 ### 本輪沒有重跑或尚未驗證
 
