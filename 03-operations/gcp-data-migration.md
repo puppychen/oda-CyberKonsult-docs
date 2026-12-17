@@ -25,6 +25,8 @@ updated: 2026-12-15
 
 負責人明確核准時可沿用來源的簽章密鑰：發布證據填 `jwtSecretReuseApproved: true`，不得同時把 `jwtRotationVerified` 寫成已驗證。沿用的後果是切換前簽發、尚未過期的登入憑證在切換後仍然有效，使用者不會被強制重新登入；停用帳號、`tokenVersion` 遞增與 Session 撤銷仍照常生效。需要全員重新登入時另行規劃（例如在目標遞增使用者的 `tokenVersion`），並把該異動記為完整性比對後的核准差異。
 
+負責人被告知風險後仍決定讓啟用帳號保留公開預設密碼時：發布證據如實填 `defaultCredentialsAbsent: false`，另填 `defaultCredentialsRiskAccepted: true`，並記下決定的人與時間。後果是知道該密碼的人可以從網路登入這些帳號。沒有明確決定時不得填寫，工具會拒絕發布。
+
 ## 2. 操作前準備
 
 1. 固定主程式與 docs commit、Node／pnpm／uv lockfile、模型與 Qdrant 版本。

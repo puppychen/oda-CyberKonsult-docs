@@ -3,7 +3,7 @@ audience: both
 purpose: runbook
 status: review
 owner: ODA Cyber Konsult
-updated: 2026-12-15
+updated: 2026-12-17
 ---
 
 # GCP 部署操作手冊
@@ -199,7 +199,7 @@ docker run --platform linux/amd64 --memory=16g --cpus=4 \
 | RAG | port 3502、4 CPU／16 GiB、min 1、max 1、concurrency 80、timeout 300 秒 | 單一 Gunicorn／清洗 worker、`--no-cpu-throttling`；完整模型記憶體需實測；concurrency 不可調回 2，原因見下方 |
 | SearXNG | port 8080、1 CPU／512 MiB、min 1、max 2 | internal ingress、獨立 secret 與受控出口 |
 
-這是待真 GCP 量測的起點，尚非容量／費用承諾。背景工作在 HTTP 回應後繼續，RAG 不可改 min 0 或只於請求時分配 CPU；min 1 也不保證永不重啟，仍須驗證 lease 接手。參考 [CPU](https://docs.cloud.google.com/run/docs/configuring/services/cpu) 與 [計費](https://docs.cloud.google.com/run/docs/configuring/billing-settings)。
+容量量測（2026-12-17）：20 人同時使用並同時清洗一份檔案時錯誤為 0，後端 CPU 最高 77%；數字見驗證紀錄，不是長期容量或費用的承諾。運算執行緒 `OMP_NUM_THREADS` 設為 4，與 4 CPU、單一清洗 worker 相符。背景工作在 HTTP 回應後繼續，RAG 不可改 min 0 或只於請求時分配 CPU；min 1 也不保證永不重啟，仍須驗證 lease 接手。參考 [CPU](https://docs.cloud.google.com/run/docs/configuring/services/cpu) 與 [計費](https://docs.cloud.google.com/run/docs/configuring/billing-settings)。
 
 **RAG 的 concurrency 不可調回 2。** RAG 只有一個執行個體，而 API 會為每位連線中的使用者各開一條 WebSocket 到 RAG（即時進度），每條連線都長期佔一個同時處理名額。2026-12-16 演練時，concurrency 為 2：兩條即時進度連線開著，其餘 30 個經 API 轉到 RAG 的查詢全部等 10 秒後被平台以 429 拒絕（紀錄訊息 `The request was aborted after waiting too long for an available instance`）。改為 80 後，12 條連線同時開著，再同時送 4 個聊天、15 個查詢與 1 筆清洗，全部成功，12 條連線都收到完成通知。清洗與個資偵測不靠這個數字節流：清洗由單一 worker 排隊，個資偵測由單一 NLP 子程序排隊。發布工具會拒絕把 concurrency 不是 80 的 RAG 版本切成正式流量。
 
@@ -373,9 +373,9 @@ curl --include --request OPTIONS "$API_URL/api/auth/login" \
 1. 發布負責人確認本機品質、隔離預備全流程、真實資料搬移演練與維護安排；另取得實際雲端操作授權。
 2. 記錄三服務原 revision／digest／secret 版本及三個 Hosting release，選定相容的回退版本；完整 secret 值不得存入 docs。
 3. 管制所有寫入入口、排空任務並停止舊 worker；沒有已驗證的一鍵維護模式，不可只封 UI 就假定停寫。
-4. 依資料搬移手冊建立一致備份，在新空目標 DB／私有桶／向量資源還原、016 升級與比對，完成仍用預設密碼的啟用帳號的目標密碼重設（以雲端資料庫為來源時是 4 個）；舊資料與來源保留。三筆缺原始檔的紀錄依負責人 2026-12-15 的決定不搬（只在副本刪除），其餘缺檔仍須補齊才算通過。
+4. 依資料搬移手冊建立一致備份，在新空目標 DB／私有桶／向量資源還原、016 升級與比對，完成仍用預設密碼的啟用帳號的目標密碼重設（以雲端資料庫為來源時是 4 個）；負責人明確接受保留預設密碼的風險時，改以 `defaultCredentialsRiskAccepted` 記錄（見搬移手冊第 1 節）。舊資料與來源保留。三筆缺原始檔的紀錄依負責人 2026-12-15 的決定不搬（只在副本刪除），其餘缺檔仍須補齊才算通過。
 5. 對 SearXNG、RAG、API 分別執行第 6.3 節的 candidate／activate／promote，逐次核對 manifest、證據與實際目前 revision。candidate 只作探針；activate 才啟用業務及背景工作，兩者不可混用。
-6. API **一次切換至新版 100%**；確認舊 tag 入口及既有長連線已關閉，不留可接受舊認證協定的存活入口。
+6. API **一次切換至新版 100%**；確認舊 tag 入口及既有長連線已關閉，不留可接受舊認證協定的存活入口。對外開放（`allUsers` 的 `roles/run.invoker`）是整個服務一起生效，帶標籤的舊版本網址也會跟著開放，所以**先移除所有標籤，再開放**。
 7. 使用正式網址重建／發布三前端，完成正式網域的登入、刷新、直傳、清洗審核、入庫及聊天，再恢復使用者入口。
 8. 初期觀察 30～60 分鐘核心操作，並保留至少一個完整業務週期紀錄。此為觀察建議，不代表已有長期穩定性保證。
 
@@ -431,4 +431,4 @@ Console → Monitoring 建立儀表板／告警，指定實際收件人並送測
 - 第 8 節實際操作／故障演練／容量結果、告警送達、相容回退版本與復原結果。
 - 已知限制、人工待驗、負責人及未完成項；未完成的功能不能標成正式驗收通過。
 
-**目前狀態（2026-12-16）：GCP 資源已建立，資料路徑與三個服務已在演練資料庫與不接正式流量的版本上走通，包含 IAM、CORS、實際資料傳輸與使用流程；正式切換、故障與容量演練及雲端穩定性尚未執行。** 實際品質完成與環境阻擋以最新驗證紀錄為準，不以本手冊代替執行證據。
+**目前狀態（2026-12-17）：已正式切換。資料庫、RAG、API 與三個前端都在 GCP 上運作，故障與容量演練已完成；真實帳號的人工操作、上線後觀察與長期穩定性尚未完成。** 實際品質完成與環境阻擋以最新驗證紀錄為準，不以本手冊代替執行證據。
