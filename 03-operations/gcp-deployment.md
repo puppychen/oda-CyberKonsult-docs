@@ -199,6 +199,8 @@ docker run --platform linux/amd64 --memory=16g --cpus=4 \
 | RAG | port 3502、4 CPU／16 GiB、min 1、max 1、concurrency 80、timeout 300 秒 | 單一 Gunicorn／清洗 worker、`--no-cpu-throttling`；完整模型記憶體需實測；concurrency 不可調回 2，原因見下方 |
 | SearXNG | port 8080、1 CPU／512 MiB、min 1、max 2 | internal ingress、獨立 secret 與受控出口 |
 
+**API 實際設定（2026-12-17）**：1 CPU／512 MiB、常駐 1 台、最多 20 台。發布工具不管 API 的台數與記憶體，常駐台數要在服務層級另外設定（`gcloud run services update oda-api --min=1`，不會產生新版本）。20 人的量測中 API 只用到 1 台，記憶體最高 17%、CPU 最高 16%，所以沒有調到 1 GiB，也沒有把上限壓到 1 台。
+
 容量量測（2026-12-17）：20 人同時使用並同時清洗一份檔案時錯誤為 0，後端 CPU 最高 77%；數字見驗證紀錄，不是長期容量或費用的承諾。運算執行緒 `OMP_NUM_THREADS` 設為 4，與 4 CPU、單一清洗 worker 相符。背景工作在 HTTP 回應後繼續，RAG 不可改 min 0 或只於請求時分配 CPU；min 1 也不保證永不重啟，仍須驗證 lease 接手。參考 [CPU](https://docs.cloud.google.com/run/docs/configuring/services/cpu) 與 [計費](https://docs.cloud.google.com/run/docs/configuring/billing-settings)。
 
 **RAG 的 concurrency 不可調回 2。** RAG 只有一個執行個體，而 API 會為每位連線中的使用者各開一條 WebSocket 到 RAG（即時進度），每條連線都長期佔一個同時處理名額。2026-12-16 演練時，concurrency 為 2：兩條即時進度連線開著，其餘 30 個經 API 轉到 RAG 的查詢全部等 10 秒後被平台以 429 拒絕（紀錄訊息 `The request was aborted after waiting too long for an available instance`）。改為 80 後，12 條連線同時開著，再同時送 4 個聊天、15 個查詢與 1 筆清洗，全部成功，12 條連線都收到完成通知。清洗與個資偵測不靠這個數字節流：清洗由單一 worker 排隊，個資偵測由單一 NLP 子程序排隊。發布工具會拒絕把 concurrency 不是 80 的 RAG 版本切成正式流量。
