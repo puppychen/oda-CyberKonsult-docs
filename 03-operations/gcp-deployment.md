@@ -3,7 +3,7 @@ audience: both
 purpose: runbook
 status: review
 owner: ODA Cyber Konsult
-updated: 2026-12-17
+updated: 2026-12-18
 ---
 
 # GCP 部署操作手冊
@@ -418,6 +418,14 @@ Console → Monitoring 建立儀表板／告警，指定實際收件人並送測
 | 每次發布 | 保存來源 SHA、映像 digest、secret 版本、schema、前端 release、驗證及回退結果 |
 | 定期還原演練 | DB／Qdrant／uploads／output 一起還原至隔離環境，記錄實際恢復時間、資料完整性與缺口；依正式核准頻率執行 |
 | 機密輪換 | 在受控流程更新兩端 key／secret 版本，驗證登入、HTTP／WS 及現有 session 行為後才停用舊版本 |
+
+### 目前設定（2026-12-18）
+
+- **向量資料磁碟快照**：排程 `oda-qdrant-daily` 掛在 `oda-qdrant-data`，每天 19:00 UTC（台灣 03:00）拍一次，保留 14 天，存放 `asia-east1`；磁碟被刪除時，已拍的快照會保留。另有手動快照 `oda-qdrant-data-20261218-baseline`，不受保留期限制，不用時要另外刪除。快照拍的是執行中的磁碟，等同突然斷電當下的狀態，Qdrant 開機時會用寫入日誌補齊。
+- **快照還原演練（2026-12-18）**：由 baseline 快照建立磁碟，掛到沒有服務帳戶、沒有對外 IP 的臨時主機，用同一個 Qdrant 映像（`sha256:d122138f…a4c6`）開起來。集合狀態 green、2,684 筆、1536 維、5 個欄位索引；把編號、內容雜湊與向量逐筆算成指紋，和正式主機相同。腳本在搬移工作紀錄的 `scripts/restoretest-startup.sh`、`scripts/qdrant_fingerprint.py`。
+- **正式環境還原步驟**：由快照建立新磁碟 → 停止 `oda-qdrant` → 卸下 `oda-qdrant-data`（不要刪）→ 以裝置名稱 `qdrant-data` 掛上新磁碟 → 開機。開機腳本用裝置名稱找磁碟、用檔案系統 UUID 掛載，由快照還原的磁碟 UUID 與原磁碟相同。這段替換流程待演練。
+- **停機通知**：可用性檢查「歐達 API 與知識庫就緒檢查」每 5 分鐘從多個地區呼叫 API 的 `/health/ready`。API 會一併檢查資料庫與 RAG，RAG 再檢查向量集合，所以向量主機、RAG、資料庫任一項異常都會讓檢查失敗。告警政策「歐達 API 或知識庫無法使用」在兩個以上地區失敗超過 1 分鐘時寄信給 Jake，恢復後自動結案。
+- **尚未涵蓋**：Qdrant 磁碟用量、5xx 比例、清洗佇列、費用等其他監看項目；資料庫與上傳檔案的備份另依 Cloud SQL 與儲存桶的設定。
 
 舊 [備份策略](./backup-strategy.md) 的 POC RTO 4 小時／RPO 24 小時、collection 名稱及路徑不能直接當 GCP 正式設定。RTO 是可接受的恢復時間，RPO 是最多可容忍的資料遺失時間；正式值、保留期、HA 與責任人需由 Jake／維運核准並完成演練。舊手冊的 US$100～110 月費不再適用完整模型配置，需以實際區域、常駐資源、NAT、SQL、備份、Storage、日誌及模型用量重估。
 
